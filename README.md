@@ -5,9 +5,13 @@
 A local AI gateway for Claude Code with provider fallback. It runs on your
 own computer, exposes one endpoint and one auto-generated gateway key, and
 routes requests across your own provider accounts (OpenRouter, Requesty,
-Kilo Gateway, Groq, Gemini, DeepSeek, Cerebras, Ollama, OpenAI). If a
-provider errors or is rate-limited (HTTP 429), the router automatically
-tries the next provider in your chain and puts the failing one on cooldown.
+Kilo Gateway, Groq, Gemini, DeepSeek, Cerebras, OpenAI, Ollama). If a
+provider errors before streaming starts, returns a malformed response, or
+is rate-limited (HTTP 429), the router automatically tries the next
+provider in your chain and puts the failing one on cooldown. If a stream
+dies mid-response, Switchyard sends the client an explicit error instead
+of pretending the partial answer completed — it cannot fall back once
+tokens have already been delivered.
 
 Pure Python 3 standard library — no `pip install`, no VPS, no account with
 this project. Your keys never leave your machine except to the providers
@@ -57,9 +61,15 @@ flowchart LR
 - Anthropic format: `POST /v1/messages` (what Claude Code uses)
 - OpenAI format: `POST /v1/chat/completions` (Cline, Cursor, etc.)
 - Streaming and tool calling are translated between the two formats.
-- `GET /health` and `GET /v1/models` for status checks.
+  Translation is practical, not lossless: for example Anthropic prompt
+  caching (`cache_control`) and thinking blocks are not forwarded to
+  OpenAI-compatible providers, and streamed token counts are estimates
+  when the provider does not report usage.
+- `GET /health` for status checks (no key needed, localhost Host only);
+  `GET /v1/models` requires the gateway key.
 - A localhost-only setup wizard at `/setup` for entering keys and ordering
-  the fallback chain.
+  the fallback chain. Requests with a non-localhost `Host` header are
+  rejected, which blocks DNS-rebinding pages from reaching it.
 
 ## Quick start
 
@@ -84,7 +94,11 @@ python3 server.py      # or ./start.sh
 Verify it is up: `curl http://127.0.0.1:8787/health`. On first run a
 gateway key is auto-generated, saved to `.gateway_key`, and printed in the
 terminal. Keep the server window open while you work; stop it with Ctrl+C.
-To rotate the gateway key: `python3 server.py --generate-key`.
+To rotate the gateway key: stop the server, run
+`python3 server.py --generate-key`, then restart it — a running server
+keeps its old key until restarted. If you set `GATEWAY_API_KEY` in `.env`
+(minimum 32 characters), that value takes precedence over `.gateway_key`;
+rotate by editing `.env` and restarting.
 
 ## Using it with Claude Code manually
 
@@ -110,9 +124,10 @@ chain; Ollama needs no key.
 | `HOST` | `127.0.0.1` | Bind address. Keep it localhost — see Security. |
 | `PORT` | `8787` | Port the gateway listens on. |
 | `FALLBACK_CHAIN` | see `.env.example` | Comma-separated `provider/model` list tried in order for `model=auto`. Strongest first. |
-| `COOLDOWN_SECONDS` | `300` | How long a rate-limited provider is skipped. |
+| `COOLDOWN_SECONDS` | `300` | Default cooldown after a 429 (a provider `Retry-After` overrides it, capped at 900s). Auth/not-found/5xx failures also cool down with backoff. |
 | `UPSTREAM_TIMEOUT_SECONDS` | `180` | How long to wait for one provider before giving up. |
-| `GATEWAY_API_KEY` | auto-generated | Optional fixed gateway key; leave unset to use `.gateway_key`. |
+| `REQUEST_DEADLINE_SECONDS` | `120` | Total budget across the whole fallback chain for one request. |
+| `GATEWAY_API_KEY` | auto-generated | Optional fixed gateway key (min 32 chars); leave unset to use `.gateway_key`. |
 | `OPENROUTER_API_KEY` / `REQUESTY_API_KEY` / `KILO_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `CEREBRAS_API_KEY` / `OPENAI_API_KEY` | — | One key per provider you use. Kilo works without a key; a key raises its limits. |
 | `<PROVIDER>_BASE_URL` | provider default | Advanced override, e.g. `OLLAMA_BASE_URL=http://127.0.0.1:11434/v1`. |
 
@@ -131,16 +146,29 @@ chain; Ollama needs no key.
   catalog, and put a dependable pay-as-you-go model last.
 - **Claude Code warns about credentials** — both `ANTHROPIC_API_KEY` and
   `ANTHROPIC_AUTH_TOKEN` are set. Unset `ANTHROPIC_API_KEY` in that shell.
-- **Setup page refuses to open (403)** — by design it only works from the
-  same computer: `http://127.0.0.1:8787/setup`.
+- **Setup page refuses to open (403/421)** — by design it only works from
+  the same computer with a localhost address: `http://127.0.0.1:8787/setup`.
+  A custom hostname pointing at 127.0.0.1 is rejected (DNS-rebinding
+  protection).
+- **502 "All providers failed"** — every candidate errored (dead key,
+  missing model, provider down). Upstream error details are deliberately
+  not forwarded to the client; test each provider in `/setup` to find the
+  broken one. A 429 means every candidate was rate-limited.
 - **Slow first token** — a provider may be timing out before fallback.
   Lower `UPSTREAM_TIMEOUT_SECONDS`, or move it later in the chain.
 
 ## Security notes
 
-- **Localhost only.** The server binds to `127.0.0.1` by default and the
-  setup wizard only opens from your own machine. Do not expose it to a
-  network or the internet — anyone who can reach it can spend your keys.
+- **Localhost only.** The server binds to `127.0.0.1` by default, the
+  setup wizard only opens from your own machine, and requests carrying a
+  non-localhost `Host` header are rejected (421) so a DNS-rebinding web
+  page cannot read the gateway key or rewrite your config. The gateway
+  key is not rendered into the setup page; it is revealed only on an
+  explicit click. Do not expose it to a network or the internet — anyone
+  who can reach it can spend your keys.
+- **Logging.** Prompts are not logged. Fallback log lines contain only
+  the provider/model and HTTP status; upstream error bodies (which can
+  echo key prefixes) are never forwarded to clients or written to logs.
 - **Keys stay local.** Provider keys live in your `.env`; the gateway key
   lives in `.gateway_key`. Both are gitignored. Never commit or share them.
 - **Rotate if exposed.** If a key appears in a screenshot, zip, or repo,
@@ -158,7 +186,12 @@ chain; Ollama needs no key.
 - Provider model IDs, quotas, and pricing change often — check each
   provider's catalog and terms. Check data-use policies before sending
   private code to any provider.
-- This is a personal tool, provided as-is under the MIT license.
+- This is a personal, single-user tool, provided as-is under the MIT
+  license. It has automated tests (`python3 -m unittest discover -s tests`)
+  and CI, but it is not a hardened multi-tenant gateway: no budgets,
+  analytics, load balancing, or per-client rate limiting. See
+  [CHANGELOG.md](CHANGELOG.md) for the 2026-12-21 security/reliability
+  hardening pass.
 
 ## License
 
