@@ -1,0 +1,6 @@
+.env
+.gateway_key
+*.log
+*.bak
+__pycache__/
+*.pyc
