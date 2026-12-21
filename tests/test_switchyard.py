@@ -1,0 +1,420 @@
+"""Switchyard tests: stdlib unittest, fake loopback upstream, no real
+provider calls. Imports a temp copy of server.py with a test gateway
+key so no .gateway_key/.env is created in the repo tree."""
+import http.client
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TEST_KEY = "test-gateway-key-0123456789abcdef0123456789"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class FakeUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length) or b"{}")
+        model = req.get("model", "")
+        if model == "m-401":
+            body = b'{"error":{"message":"Incorrect API key: sk-secret-LEAK123456"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif model == "m-429":
+            body = b'{"error":{"message":"rate limited"}}'
+            self.send_response(429)
+            self.send_header("Retry-After", "7")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif model == "m-html":
+            body = b"<html><body>challenge</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif model == "m-truncate":
+            payload = (b'data: {"choices":[{"delta":{"content":"hel"},'
+                       b'"finish_reason":null}]}\n\n')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload) + 500))
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            self.connection.close()
+        elif model == "m-stream-ok":
+            payload = (
+                b'data: {"choices":[{"delta":{"content":"hello"},'
+                b'"finish_reason":null}]}\n\n'
+                b'data: {"choices":[{"delta":{},'
+                b'"finish_reason":"stop"}]}\n\n'
+                b"data: [DONE]\n\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        else:  # m-good / m-usage-null / anything else
+            usage = None if model == "m-usage-null" else {
+                "prompt_tokens": 11, "completion_tokens": 3}
+            body = json.dumps({
+                "choices": [{"message": {"content": "ok"},
+                             "finish_reason": "stop"}],
+                "usage": usage}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+def load_server(upstream_port):
+    tmp = tempfile.mkdtemp(prefix="switchyard-test-")
+    shutil.copy(os.path.join(REPO, "server.py"), os.path.join(tmp, "server.py"))
+    env = {
+        "GATEWAY_API_KEY": TEST_KEY,
+        "OPENROUTER_API_KEY": "fake-openrouter-key",
+        "GROQ_API_KEY": "fake-groq-key",
+        "OPENROUTER_BASE_URL": f"http://127.0.0.1:{upstream_port}/v1",
+        "GROQ_BASE_URL": f"http://127.0.0.1:{upstream_port}/v1",
+        "FALLBACK_CHAIN": "openrouter/m-good,groq/m-good",
+    }
+    # Provider keys are read from os.environ at call time, so the fake
+    # env stays installed for the whole test class (fake values only).
+    os.environ.update(env)
+    spec = importlib.util.spec_from_file_location(
+        "switchyard_server", os.path.join(tmp, "server.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module._test_tmp = tmp
+    return module
+
+
+class SwitchyardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
+        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+        cls.mod = load_server(cls.upstream.server_address[1])
+        cls.gateway = cls.mod.GatewayServer(("127.0.0.1", 0), cls.mod.Handler)
+        cls.port = cls.gateway.server_address[1]
+        threading.Thread(target=cls.gateway.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gateway.shutdown()
+        cls.upstream.shutdown()
+        shutil.rmtree(cls.mod._test_tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.mod._cooldowns.clear()
+        self.mod._failures.clear()
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-good", "groq/m-good"]
+        self.mod.restart_server = lambda: None
+
+    def request(self, method, path, body=None, headers=None, raw=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        payload = raw if raw is not None else (
+            json.dumps(body).encode() if body is not None else None)
+        conn.request(method, path, body=payload, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp.status, dict(resp.getheaders()), data
+
+    def auth(self):
+        return {"Authorization": f"Bearer {TEST_KEY}",
+                "Content-Type": "application/json"}
+
+    # P0-2 auth
+    def test_missing_auth_rejected(self):
+        status, _, _ = self.request("GET", "/v1/models")
+        self.assertEqual(status, 401)
+
+    def test_wrong_auth_rejected_right_auth_ok(self):
+        status, _, _ = self.request(
+            "GET", "/v1/models", headers={"x-api-key": "wrong"})
+        self.assertEqual(status, 401)
+        status, _, _ = self.request("GET", "/v1/models", headers=self.auth())
+        self.assertEqual(status, 200)
+
+    def test_empty_key_file_regenerates(self):
+        mod = self.mod
+        key_file = os.path.join(mod._test_tmp, "empty_key")
+        open(key_file, "w").close()
+        old_file, old_env = mod._KEY_FILE, os.environ.get("GATEWAY_API_KEY")
+        mod._KEY_FILE = key_file
+        os.environ.pop("GATEWAY_API_KEY", None)
+        try:
+            key, generated = mod.load_or_create_gateway_key()
+        finally:
+            mod._KEY_FILE = old_file
+            if old_env is not None:
+                os.environ["GATEWAY_API_KEY"] = old_env
+        self.assertTrue(generated)
+        self.assertGreaterEqual(len(key), 32)
+
+    def test_short_env_key_refused(self):
+        os.environ["GATEWAY_API_KEY"] = "short"
+        try:
+            with self.assertRaises(SystemExit):
+                self.mod.load_or_create_gateway_key()
+        finally:
+            os.environ.pop("GATEWAY_API_KEY", None)
+
+    # P0-3 host validation / key not rendered
+    def test_evil_host_rejected_everywhere(self):
+        for path in ("/setup", "/health", "/v1/models"):
+            status, _, _ = self.request(
+                "GET", path, headers={"Host": "evil.example:8787"})
+            self.assertEqual(status, 421, path)
+
+    def test_localhost_host_ok_and_security_headers(self):
+        status, headers, _ = self.request(
+            "GET", "/health", headers={"Host": "localhost:8787"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertIn("default-src 'none'",
+                      headers.get("Content-Security-Policy", ""))
+
+    def test_setup_html_does_not_render_key(self):
+        status, _, body = self.request("GET", "/setup")
+        self.assertEqual(status, 200)
+        self.assertNotIn(TEST_KEY.encode(), body)
+        self.assertIn(b"reveal-key", body)
+
+    def test_reveal_key_requires_setup_header(self):
+        status, _, _ = self.request("POST", "/setup/reveal-key", body={})
+        self.assertEqual(status, 403)
+        status, _, body = self.request(
+            "POST", "/setup/reveal-key", body={},
+            headers={"X-Setup": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["gateway_api_key"], TEST_KEY)
+
+    # P0-4 env injection
+    def test_save_env_rejects_injection(self):
+        with self.assertRaises(ValueError):
+            self.mod.save_env({"OPENROUTER_API_KEY": "x\nEVIL=1"})
+        with self.assertRaises(ValueError):
+            self.mod.save_env({"BAD=NAME": "x"})
+
+    def test_setup_save_rejects_bad_model(self):
+        status, _, body = self.request(
+            "POST", "/setup/save",
+            body={"providers": [{"provider": "openrouter", "enabled": True,
+                                 "key": "", "model": "m\nFAKE=1"}]},
+            headers={"X-Setup": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["ok"])
+
+    def test_save_env_atomic_and_dedupes(self):
+        env_path = os.path.join(self.mod.BASE_DIR, ".env")
+        with open(env_path, "w") as fh:
+            fh.write("A=1\nA=2\nKEEP=me\n")
+        self.mod.save_env({"A": "3"})
+        text = open(env_path).read()
+        self.assertEqual(text.count("A="), 1)
+        self.assertIn("KEEP=me", text)
+        self.assertFalse(os.path.exists(env_path + ".tmp"))
+
+    # P0-5 validation / malformed upstream fallback
+    def test_list_body_400(self):
+        status, _, _ = self.request("POST", "/v1/messages", raw=b"[1,2,3]",
+                                    headers=self.auth())
+        self.assertEqual(status, 400)
+
+    def test_model_not_string_400(self):
+        status, _, _ = self.request(
+            "POST", "/v1/messages",
+            body={"model": 123, "messages": []}, headers=self.auth())
+        self.assertEqual(status, 400)
+
+    def test_malformed_200_falls_back(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-html", "groq/m-good"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto",
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["content"][0]["text"], "ok")
+
+    def test_usage_null_ok(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-usage-null"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto",
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["usage"]["input_tokens"], 0)
+
+    # P0-1 stream truncation
+    def test_stream_truncation_emits_error_not_stop(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-truncate"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto", "stream": True,
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertIn(b"event: error", body)
+        self.assertIn(b"ended prematurely", body)
+        self.assertNotIn(b"message_stop", body)
+        self.assertNotIn(b"end_turn", body)
+
+    def test_stream_complete_emits_stop(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-stream-ok"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto", "stream": True,
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertIn(b"message_stop", body)
+        self.assertNotIn(b"event: error", body)
+
+    # P1-6 error mapping / redaction
+    def test_upstream_401_maps_502_no_leak(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-401"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto",
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 502)
+        self.assertNotIn(b"sk-secret", body)
+        self.assertNotIn(b"LEAK", body)
+
+    def test_all_429_maps_429_with_retry_after(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-429", "groq/m-429"]
+        status, headers, _ = self.request(
+            "POST", "/v1/chat/completions",
+            body={"model": "auto",
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 429)
+        self.assertIn("Retry-After", headers)
+
+    def test_unknown_provider_400(self):
+        status, _, _ = self.request(
+            "POST", "/v1/chat/completions",
+            body={"model": "nope/model", "messages": []},
+            headers=self.auth())
+        self.assertEqual(status, 400)
+
+    # P1-7/8 circuit breaker, retry-after, deadline
+    def test_retry_after_parsing(self):
+        mod = self.mod
+        self.assertEqual(mod.parse_retry_after("0"), 0)
+        self.assertEqual(mod.parse_retry_after("99999"), 900)
+        self.assertIsNone(mod.parse_retry_after("garbage"))
+        future = time.strftime("%a, %d %b %Y %H:%M:%S GMT",
+                               time.gmtime(time.time() + 120))
+        parsed = mod.parse_retry_after(future)
+        self.assertTrue(100 <= parsed <= 120)
+
+    def test_cooldown_zero_means_none(self):
+        self.mod.start_cooldown("openrouter/m-good", 0)
+        self.assertFalse(self.mod.on_cooldown("openrouter/m-good"))
+
+    def test_auth_failure_circuit_breaks(self):
+        self.mod.record_failure("openrouter/m-401", 401)
+        self.assertTrue(self.mod.on_cooldown("openrouter/m-401"))
+
+    def test_request_deadline_bounds_chain(self):
+        mod = self.mod
+        original = mod.call_upstream
+        calls = []
+
+        def slow(model_id, payload, timeout=None, **kw):
+            calls.append(model_id)
+            time.sleep(0.3)
+            raise mod.UpstreamFailure(model_id, 502, "slow")
+
+        mod.call_upstream = slow
+        old_deadline = mod.REQUEST_DEADLINE_SECONDS
+        mod.REQUEST_DEADLINE_SECONDS = 0.2
+        try:
+            with self.assertRaises(mod.UpstreamFailure):
+                mod.call_with_fallback("auto", {"messages": []})
+        finally:
+            mod.call_upstream = original
+            mod.REQUEST_DEADLINE_SECONDS = old_deadline
+        self.assertEqual(len(calls), 1)
+
+    # P1-9 wizard
+    def test_openai_card_present_nine_providers(self):
+        ids = [info["id"] for info in self.mod.PROVIDER_INFO]
+        self.assertEqual(len(ids), 9)
+        self.assertIn("openai", ids)
+
+    def test_save_preserves_unknown_chain_entry(self):
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-good", "custom/my-model"]
+        status, _, body = self.request(
+            "POST", "/setup/save",
+            body={"providers": [{"provider": "openrouter", "enabled": True,
+                                 "key": "", "model": "m-good"}]},
+            headers={"X-Setup": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        chain = json.loads(body)["chain"]
+        self.assertIn("custom/my-model", chain)
+
+    def test_done_verifies_health_and_no_innerhtml(self):
+        html_text = self.mod.setup_html()
+        self.assertNotIn("innerHTML", html_text)
+        self.assertIn("did not come back", html_text)
+        self.assertIn("textContent", html_text)
+
+    # P1-11/12 HEAD + limits
+    def test_head_unknown_404_health_200_no_body(self):
+        status, _, body = self.request("HEAD", "/definitely-not-a-route")
+        self.assertEqual(status, 404)
+        self.assertEqual(body, b"")
+        status, _, body = self.request("HEAD", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+
+    def test_oversized_body_413(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/v1/messages")
+        conn.putheader("Authorization", f"Bearer {TEST_KEY}")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "999999999")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 413)
+
+    def test_config_range_validation(self):
+        with self.assertRaises(SystemExit):
+            self.mod._env_int("PORT", 8787, 1, 65535) \
+                if False else self._bad_port()
+
+    def _bad_port(self):
+        os.environ["PORT"] = "-1"
+        try:
+            return self.mod._env_int("PORT", 8787, 1, 65535)
+        finally:
+            os.environ.pop("PORT", None)
+
+
+if __name__ == "__main__":
+    unittest.main()
