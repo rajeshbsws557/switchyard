@@ -1,6 +1,6 @@
 @echo off
 REM Double-click this (after start.bat is running) to open Claude Code
-REM connected to your Rajesh AI Router with smart routing.
+REM connected to your Switchyard with smart routing.
 cd /d "%~dp0"
 
 if not exist ".gateway_key" (
@@ -20,7 +20,7 @@ set ANTHROPIC_SMALL_FAST_MODEL=auto
 REM Register "auto" as a custom model so Claude Code accepts it.
 set ANTHROPIC_CUSTOM_MODEL_OPTION=auto
 set ANTHROPIC_CUSTOM_MODEL_OPTION_NAME=Smart routing (auto)
-set ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION=Rajesh AI Router fallback chain
+set ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION=Switchyard fallback chain
 
 claude %*
 pause
