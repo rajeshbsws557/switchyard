@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Rajesh AI Router — your own legitimate AI gateway for Claude Code.
+Switchyard — your own legitimate AI gateway for Claude Code.
 
 Combines YOUR OWN provider accounts (OpenRouter, Requesty, Kilo,
 Groq, Gemini, DeepSeek, Cerebras, Ollama) behind one endpoint and one
@@ -227,11 +227,11 @@ def call_upstream(model_id, payload):
     # HTTP 403 error 1010 even when the API key is perfectly valid.
     headers = {"Content-Type": "application/json",
                "Accept": "application/json",
-               "User-Agent": "Rajesh-AI-Router/1.0 (OpenAI-compatible gateway)"}
+               "User-Agent": "Switchyard/1.0 (OpenAI-compatible gateway)"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if provider == "openrouter":
-        headers["X-Title"] = "Rajesh AI Router"
+        headers["X-Title"] = "Switchyard"
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(body).encode(), headers=headers, method="POST")
@@ -450,7 +450,7 @@ def open_claude_code():
                ANTHROPIC_SMALL_FAST_MODEL="auto",
                ANTHROPIC_CUSTOM_MODEL_OPTION="auto",
                ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Smart routing (auto)",
-               ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="Rajesh AI Router fallback chain")
+               ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="Switchyard fallback chain")
     # Claude Code may use the wrong credential if both are set.
     env.pop("ANTHROPIC_API_KEY", None)
     system = platform.system()
@@ -527,7 +527,7 @@ def setup_html():
     return f"""<!doctype html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rajesh AI Router — Setup</title>
+<title>Switchyard — Setup</title>
 <style>
  body{{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px 120px;
       background:#0f1115;color:#e8eaf0}}
@@ -549,7 +549,7 @@ def setup_html():
  #msg{{margin:12px 0;min-height:22px}}
  code{{background:#1d232f;padding:2px 6px;border-radius:6px;word-break:break-all}}
 </style></head><body>
-<h1>Rajesh AI Router — Setup</h1>
+<h1>Switchyard — Setup</h1>
 <p>For each provider you want to use, click <b>Get an API key</b>, create an account on that provider's site, then paste your key here. Use the arrows to set the order — the top provider is tried first, and if it errors or is rate-limited (429) the router automatically falls back to the next one. Untick anything you do not want. Press <b>Done</b> to save and restart the server.</p>
 <p class="muted">Gateway key (for Claude Code):
 <code id="gwkey">{html.escape(GATEWAY_API_KEY)}</code>
@@ -928,7 +928,7 @@ def main():
             f"Error: could not start on http://{HOST}:{PORT} ({exc}). "
             "Is another copy of the router already running? "
             "Stop it, or set a different PORT in .env.")
-    print(f"Rajesh AI Router: http://{HOST}:{PORT}")
+    print(f"Switchyard: http://{HOST}:{PORT}")
     print(f"Setup wizard:    http://{HOST}:{PORT}/setup")
     print(f"Gateway API key: {GATEWAY_API_KEY}"
           + ("  <- auto-generated, saved in .gateway_key" if _KEY_WAS_GENERATED else ""))
