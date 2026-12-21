@@ -4,9 +4,11 @@ Switchyard — your own legitimate AI gateway for Claude Code.
 
 Combines YOUR OWN provider accounts (OpenRouter, Requesty, Kilo,
 Groq, Gemini, DeepSeek, Cerebras, Ollama) behind one endpoint and one
-auto-generated key, with smart fallback: when one provider hits its
-limit (429) or errors, the next provider in the chain is tried
-automatically, and the limited one is put on cooldown.
+auto-generated key, with smart fallback: when one provider errors before
+streaming starts, or is rate-limited (429), the next provider in the
+chain is tried automatically and the failing one is put on cooldown.
+If a stream dies mid-response, the client gets an explicit error
+event instead of a fake successful completion.
 
 Two API dialects are served:
   * Anthropic format  POST /v1/messages          <- Claude Code uses this
@@ -24,17 +26,24 @@ account per provider, as each provider's terms require.
 """
 
 import html
+import http.client
 import json
 import os
 import platform
+import re
 import secrets
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,20 +63,52 @@ def load_dotenv(path):
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-def _env_int(name, default):
+def _env_int(name, default, minimum, maximum):
     raw = os.environ.get(name, str(default))
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         raise SystemExit(
             f"Error: {name} must be a whole number, got {raw!r}. "
             f"Fix it in your .env file (example: {name}={default}).")
+    if not minimum <= value <= maximum:
+        raise SystemExit(
+            f"Error: {name} must be between {minimum} and {maximum}, "
+            f"got {value}. Fix it in your .env file.")
+    return value
 
 
 HOST = os.environ.get("HOST", "127.0.0.1")
-PORT = _env_int("PORT", 8787)
-UPSTREAM_TIMEOUT = _env_int("UPSTREAM_TIMEOUT_SECONDS", 180)
-COOLDOWN_SECONDS = _env_int("COOLDOWN_SECONDS", 300)
+PORT = _env_int("PORT", 8787, 1, 65535)
+UPSTREAM_TIMEOUT = _env_int("UPSTREAM_TIMEOUT_SECONDS", 180, 1, 600)
+COOLDOWN_SECONDS = _env_int("COOLDOWN_SECONDS", 300, 0, 900)
+# Total budget across the whole fallback chain for one request, so
+# N providers x UPSTREAM_TIMEOUT can never pin a thread for minutes.
+REQUEST_DEADLINE_SECONDS = _env_int("REQUEST_DEADLINE_SECONDS", 120, 5, 1800)
+MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_CONCURRENT_HANDLERS = 32
+MAX_COOLDOWN_SECONDS = 900
+MIN_GATEWAY_KEY_LENGTH = 32
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SECRET_PATTERNS = [
+    re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"AIza[A-Za-z0-9_-]{8,}"),
+    re.compile(r"gsk_[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{8,}"),
+]
+
+
+def redact(text):
+    """Strip anything that looks like a credential from log/error text."""
+    out = str(text)
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub("[redacted]", out)
+    return out
+
+
+def valid_model_id(model):
+    return isinstance(model, str) and bool(_MODEL_ID_RE.match(model))
 
 # provider -> (default OpenAI-compatible base URL, env var holding the key)
 _PROVIDER_DEFAULTS = {
@@ -98,7 +139,8 @@ FALLBACK_CHAIN = [m.strip() for m in
                   os.environ.get("FALLBACK_CHAIN", ",".join(DEFAULT_CHAIN)).split(",")
                   if m.strip()]
 
-_cooldowns = {}          # "provider/model" -> epoch when it may be retried
+_cooldowns = {}          # "provider/model" -> monotonic time it may be retried
+_failures = {}           # "provider/model" -> consecutive failure count
 _cooldown_lock = threading.Lock()
 
 
@@ -132,6 +174,9 @@ PROVIDER_INFO = [
     {"id": "cerebras", "name": "Cerebras", "badge": "Pay as you go",
      "desc": "Very fast inference, pay as you go",
      "url": "https://cloud.cerebras.ai", "model": "gpt-oss-120b"},
+    {"id": "openai", "name": "OpenAI", "badge": "API key",
+     "desc": "GPT models via the OpenAI API; pick a model ID from the OpenAI catalog",
+     "url": "https://platform.openai.com/api-keys", "model": ""},
     {"id": "ollama", "name": "Ollama (local)", "badge": "Local · private",
      "desc": "Local models on your own machine; install Ollama and pull a model first",
      "url": "https://ollama.com/download", "model": "llama3.1"},
@@ -151,14 +196,69 @@ def configured_providers():
     return [name for name in PROVIDERS if is_configured(name)]
 
 
+def _prune_cooldowns(now):
+    for model_id in [m for m, until in _cooldowns.items() if until <= now]:
+        del _cooldowns[model_id]
+
+
 def on_cooldown(model_id):
+    now = time.monotonic()
     with _cooldown_lock:
-        return _cooldowns.get(model_id, 0) > time.time()
+        _prune_cooldowns(now)
+        return _cooldowns.get(model_id, 0) > now
 
 
 def start_cooldown(model_id, seconds=None):
+    """seconds=None -> configured default; 0 -> no cooldown at all."""
+    if seconds is None:
+        seconds = COOLDOWN_SECONDS
+    seconds = max(0, min(int(seconds), MAX_COOLDOWN_SECONDS))
     with _cooldown_lock:
-        _cooldowns[model_id] = time.time() + (seconds or COOLDOWN_SECONDS)
+        if seconds == 0:
+            _cooldowns.pop(model_id, None)
+        else:
+            _cooldowns[model_id] = time.monotonic() + seconds
+
+
+def parse_retry_after(value):
+    """Retry-After header -> seconds (capped), or None if unusable.
+    Handles both delta-seconds and HTTP-date forms; 0 stays 0."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return min(int(value), MAX_COOLDOWN_SECONDS)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    delta = (when - datetime.now(timezone.utc)).total_seconds()
+    return max(0, min(int(delta), MAX_COOLDOWN_SECONDS))
+
+
+def record_failure(model_id, status, retry_after=None):
+    """Circuit-breaker: 429 honours Retry-After; auth/not-found and
+    5xx back off exponentially (capped) instead of being retried at
+    full latency on every request forever."""
+    with _cooldown_lock:
+        count = _failures.get(model_id, 0) + 1
+        _failures[model_id] = count
+    if status == 429:
+        start_cooldown(model_id, retry_after)  # None -> default, 0 -> none
+    elif status in (401, 403, 404):
+        start_cooldown(model_id, min(MAX_COOLDOWN_SECONDS, 60 * 2 ** (count - 1)))
+    elif status >= 500:
+        start_cooldown(model_id, min(MAX_COOLDOWN_SECONDS, 30 * 2 ** (count - 1)))
+
+
+def record_success(model_id):
+    with _cooldown_lock:
+        _failures.pop(model_id, None)
+        _cooldowns.pop(model_id, None)
 
 
 # --------------------------------------------------------------------------
@@ -168,29 +268,47 @@ def start_cooldown(model_id, seconds=None):
 _KEY_FILE = os.path.join(BASE_DIR, ".gateway_key")
 
 
+def _write_key_file(key):
+    tmp = _KEY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(key)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, _KEY_FILE)
+
+
 def load_or_create_gateway_key():
-    key = os.environ.get("GATEWAY_API_KEY", "")
+    key = os.environ.get("GATEWAY_API_KEY", "").strip()
     if key:
+        if len(key) < MIN_GATEWAY_KEY_LENGTH:
+            raise SystemExit(
+                f"Error: GATEWAY_API_KEY in .env is too short "
+                f"(minimum {MIN_GATEWAY_KEY_LENGTH} characters). "
+                "Set a long random value, or remove it to auto-generate one.")
         return key, False
     if os.path.exists(_KEY_FILE):
         with open(_KEY_FILE, encoding="utf-8") as fh:
-            return fh.read().strip(), False
-    key = "rajesh-" + secrets.token_urlsafe(32)
-    with open(_KEY_FILE, "w", encoding="utf-8") as fh:
-        fh.write(key)
-    os.chmod(_KEY_FILE, 0o600)
+            saved = fh.read().strip()
+        if len(saved) >= MIN_GATEWAY_KEY_LENGTH:
+            return saved, False
+        # Empty/truncated key file: never run with a guessable key.
+        sys.stderr.write("warning: .gateway_key was empty or too short; "
+                         "generating a fresh gateway key.\n")
+    key = "switchyard-" + secrets.token_urlsafe(32)
+    _write_key_file(key)
     return key, True
 
 
 GATEWAY_API_KEY, _KEY_WAS_GENERATED = load_or_create_gateway_key()
+_KEY_FROM_ENV = bool(os.environ.get("GATEWAY_API_KEY", "").strip())
 
 
 def rotate_gateway_key():
     global GATEWAY_API_KEY
-    GATEWAY_API_KEY = "rajesh-" + secrets.token_urlsafe(32)
-    with open(_KEY_FILE, "w", encoding="utf-8") as fh:
-        fh.write(GATEWAY_API_KEY)
-    os.chmod(_KEY_FILE, 0o600)
+    GATEWAY_API_KEY = "switchyard-" + secrets.token_urlsafe(32)
+    _write_key_file(GATEWAY_API_KEY)
     return GATEWAY_API_KEY
 
 
@@ -199,26 +317,30 @@ def rotate_gateway_key():
 # --------------------------------------------------------------------------
 
 class UpstreamFailure(Exception):
-    def __init__(self, model_id, status, body):
+    def __init__(self, model_id, status, body, retry_after=None):
         super().__init__(f"{model_id} -> {status}")
-        self.model_id, self.status, self.body = model_id, status, body
+        self.model_id, self.status = model_id, status
+        self.body = redact(body)[:300]
+        self.retry_after = retry_after
 
 
 def candidates_for(requested_model):
     """Ordered list of provider/model ids to try for this request."""
-    if requested_model in ("auto", "", None) or requested_model.startswith("claude"):
+    if not isinstance(requested_model, str) or requested_model in ("auto", "") \
+            or requested_model.startswith("claude"):
         chain = [m for m in FALLBACK_CHAIN if is_configured(m.split("/", 1)[0])]
         ready = [m for m in chain if not on_cooldown(m)]
         return ready or chain  # if everything is cooling down, try anyway
     return [requested_model]
 
 
-def call_upstream(model_id, payload):
+def call_upstream(model_id, payload, timeout=None, key_override=None,
+                  record_cooldown=True):
     """POST to one provider. Returns the open response on HTTP < 400,
     raises UpstreamFailure otherwise (so the caller can fall back)."""
     provider, upstream_model = model_id.split("/", 1)
     base_url, env_var = PROVIDERS[provider]
-    key = provider_key(env_var)
+    key = key_override if key_override is not None else provider_key(env_var)
     if env_var and not key and provider not in KEY_OPTIONAL:
         raise UpstreamFailure(model_id, 503, f"{env_var} is not set in .env")
     body = dict(payload, model=upstream_model)
@@ -236,46 +358,116 @@ def call_upstream(model_id, payload):
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        resp = urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
+        resp = urllib.request.urlopen(
+            request, timeout=UPSTREAM_TIMEOUT if timeout is None else timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:500]
-        if exc.code == 429:
-            retry_after = exc.headers.get("Retry-After", "")
-            start_cooldown(model_id, int(retry_after) if retry_after.isdigit() else None)
-        raise UpstreamFailure(model_id, exc.code, detail)
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise UpstreamFailure(model_id, 502, str(getattr(exc, "reason", exc)))
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            detail = ""
+        retry_after = parse_retry_after(exc.headers.get("Retry-After", "")) \
+            if exc.headers else None
+        if record_cooldown:
+            record_failure(model_id, exc.code, retry_after)
+        raise UpstreamFailure(model_id, exc.code, detail,
+                              retry_after=retry_after)
+    except (urllib.error.URLError, TimeoutError, socket.timeout,
+            http.client.HTTPException, ssl.SSLError, OSError) as exc:
+        if record_cooldown:
+            record_failure(model_id, 502)
+        raise UpstreamFailure(model_id, 502,
+                              str(getattr(exc, "reason", exc)))
     if resp.status >= 400:
-        raise UpstreamFailure(model_id, resp.status,
-                              resp.read().decode("utf-8", "replace")[:500])
+        try:
+            detail = resp.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            detail = ""
+        retry_after = parse_retry_after(resp.headers.get("Retry-After", ""))
+        if record_cooldown:
+            record_failure(model_id, resp.status, retry_after)
+        resp.close()
+        raise UpstreamFailure(model_id, resp.status, detail,
+                              retry_after=retry_after)
     return resp
 
 
-def call_with_fallback(requested_model, payload):
-    """Try each candidate in order; return (model_id, response)."""
+def call_with_fallback(requested_model, payload, validate_json=False):
+    """Try each candidate in order; return (model_id, response).
+
+    With validate_json=True (non-streaming), the upstream body is read
+    and parsed BEFORE committing to that provider, and the parsed dict
+    is returned instead of the response — a malformed HTTP 200 (e.g. a
+    Cloudflare HTML challenge) then falls back like any other error.
+    A total deadline bounds the whole chain."""
+    candidates = candidates_for(requested_model)
+    if not candidates:
+        raise UpstreamFailure(
+            requested_model if isinstance(requested_model, str) else "auto",
+            503,
+            "No provider in the routing chain has a saved API key yet. "
+            "Open http://127.0.0.1:8787/setup, paste a key, and press Done "
+            "(Test alone does not save the key).")
     failures = []
-    for model_id in candidates_for(requested_model):
-        if "/" not in model_id or model_id.split("/", 1)[0] not in PROVIDERS:
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
+    for model_id in candidates:
+        if "/" not in model_id or model_id.split("/", 1)[0] not in PROVIDERS \
+                or not valid_model_id(model_id.split("/", 1)[1]):
             failures.append(UpstreamFailure(model_id, 400, "unknown provider"))
             continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failures.append(UpstreamFailure(
+                model_id, 504, "request deadline exceeded"))
+            break
         try:
-            return model_id, call_upstream(model_id, payload)
+            resp = call_upstream(model_id, payload,
+                                 timeout=min(UPSTREAM_TIMEOUT, remaining))
+            if validate_json:
+                with resp:
+                    raw = resp.read()
+                try:
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    raise UpstreamFailure(
+                        model_id, 502, "upstream returned a non-JSON body")
+                if not isinstance(data, dict) or \
+                        not isinstance(data.get("choices"), list):
+                    raise UpstreamFailure(
+                        model_id, 502, "upstream returned an unexpected body")
+                record_success(model_id)
+                return model_id, data
+            record_success(model_id)
+            return model_id, resp
         except UpstreamFailure as exc:
+            if exc.status == 502 and validate_json:
+                record_failure(model_id, 502)
             failures.append(exc)
-            sys.stderr.write(f"fallback: {exc.model_id} failed ({exc.status}): "
-                             f"{exc.body[:300]}\n")
-    if failures:
-        last = failures[-1]
+            # Status + provider only: upstream bodies can echo request
+            # fragments or key prefixes, so they are never logged.
+            sys.stderr.write(f"fallback: {exc.model_id} failed "
+                             f"({exc.status})\n")
+        except (http.client.HTTPException, ssl.SSLError, OSError,
+                TimeoutError) as exc:
+            record_failure(model_id, 502)
+            failures.append(UpstreamFailure(model_id, 502, type(exc).__name__))
+            sys.stderr.write(f"fallback: {model_id} failed (502)\n")
+    if failures and all(f.status == 400 for f in failures):
+        raise UpstreamFailure(failures[-1].model_id, 400,
+                              "Unknown provider. Use model=auto or "
+                              "provider/model, e.g. deepseek/deepseek-flash.")
+    if failures and all(f.status == 429 for f in failures):
+        waits = [f.retry_after for f in failures if f.retry_after]
         raise UpstreamFailure(
-            last.model_id, last.status,
-            "All providers failed: " +
-            "; ".join(f"{f.model_id} ({f.status})" for f in failures) +
-            f". Last error: {last.body}")
+            failures[-1].model_id, 429,
+            "All providers are rate-limited. Retry shortly, or add "
+            "another provider to the chain in /setup.",
+            retry_after=min(waits) if waits else COOLDOWN_SECONDS)
     raise UpstreamFailure(
-        requested_model or "auto", 503,
-        "No provider in the routing chain has a saved API key yet. "
-        "Open http://127.0.0.1:8787/setup, paste a key, and press Done "
-        "(Test alone does not save the key).")
+        failures[-1].model_id if failures else "auto", 502,
+        "All providers failed: " +
+        "; ".join(f"{f.model_id} ({f.status})" for f in failures) +
+        ". Upstream error details are withheld; check the provider "
+        "keys and model IDs in /setup.")
 
 
 # --------------------------------------------------------------------------
@@ -285,8 +477,11 @@ def call_with_fallback(requested_model, payload):
 def _text_of(blocks):
     if isinstance(blocks, str):
         return blocks
-    return "".join(b.get("text", "") for b in blocks or []
-                   if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(blocks, list):
+        return ""
+    return "".join(b.get("text", "") for b in blocks
+                   if isinstance(b, dict) and b.get("type") == "text"
+                   and isinstance(b.get("text"), str))
 
 
 def anthropic_to_openai(req):
@@ -294,13 +489,15 @@ def anthropic_to_openai(req):
     system_text = _text_of(req.get("system"))
     if system_text:
         messages.append({"role": "system", "content": system_text})
-    for msg in req.get("messages", []):
+    for msg in req.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
         role, content = msg.get("role"), msg.get("content")
         if isinstance(content, str):
             messages.append({"role": role, "content": content})
             continue
         text_parts, tool_calls, tool_results, images = [], [], [], []
-        for block in content or []:
+        for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
@@ -320,7 +517,7 @@ def anthropic_to_openai(req):
                     "content": _text_of(block.get("content")) or "(no output)",
                 })
             elif btype == "image":
-                src = block.get("source", {})
+                src = block.get("source") if isinstance(block.get("source"), dict) else {}
                 if src.get("type") == "base64":
                     images.append({"type": "image_url", "image_url": {
                         "url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"}})
@@ -351,8 +548,8 @@ def anthropic_to_openai(req):
             "function": {"name": t.get("name", ""),
                          "description": t.get("description", ""),
                          "parameters": t.get("input_schema", {"type": "object", "properties": {}})},
-        } for t in req["tools"]]
-        choice = req.get("tool_choice") or {}
+        } for t in req["tools"] if isinstance(t, dict)]
+        choice = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}
         if choice.get("type") == "any":
             payload["tool_choice"] = "required"
         elif choice.get("type") == "tool":
@@ -368,31 +565,37 @@ _STOP_REASONS = {"stop": "end_turn", "length": "max_tokens",
 
 
 def openai_to_anthropic(resp_json, model_id):
-    choice = (resp_json.get("choices") or [{}])[0]
-    message = choice.get("message", {})
+    if not isinstance(resp_json, dict):
+        resp_json = {}
+    choices = resp_json.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices \
+        and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
     content = []
-    if message.get("content"):
+    if isinstance(message.get("content"), str) and message["content"]:
         content.append({"type": "text", "text": message["content"]})
     for call in message.get("tool_calls") or []:
-        fn = call.get("function", {})
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
         try:
             tool_input = json.loads(fn.get("arguments") or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             tool_input = {"_raw": fn.get("arguments", "")}
         content.append({"type": "tool_use",
                         "id": call.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
                         "name": fn.get("name", ""), "input": tool_input})
     if not content:
         content = [{"type": "text", "text": ""}]
-    usage = resp_json.get("usage", {})
+    usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
     return {
         "id": f"msg_{uuid.uuid4().hex[:24]}",
         "type": "message", "role": "assistant", "model": model_id,
         "content": content,
         "stop_reason": _STOP_REASONS.get(choice.get("finish_reason"), "end_turn"),
         "stop_sequence": None,
-        "usage": {"input_tokens": usage.get("prompt_tokens", 0),
-                  "output_tokens": usage.get("completion_tokens", 0)},
+        "usage": {"input_tokens": usage.get("prompt_tokens", 0) or 0,
+                  "output_tokens": usage.get("completion_tokens", 0) or 0},
     }
 
 
@@ -401,7 +604,13 @@ def openai_to_anthropic(resp_json, model_id):
 # --------------------------------------------------------------------------
 
 def save_env(updates):
-    """Update .env in place, preserving unrelated lines and comments."""
+    """Update .env atomically, preserving unrelated lines and comments.
+    Rejects anything that could inject extra .env lines."""
+    for name, value in updates.items():
+        if not _ENV_NAME_RE.match(name):
+            raise ValueError(f"invalid setting name: {name!r}")
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            raise ValueError(f"invalid value for {name}")
     env_path = os.path.join(BASE_DIR, ".env")
     lines = []
     if os.path.exists(env_path):
@@ -414,25 +623,39 @@ def save_env(updates):
         if stripped and not stripped.startswith("#") and "=" in stripped:
             name = stripped.split("=", 1)[0].strip()
             if name in updates:
-                out.append(f"{name}={updates[name]}")
-                seen.add(name)
+                if name not in seen:  # drop later duplicates
+                    out.append(f"{name}={updates[name]}")
+                    seen.add(name)
                 continue
         out.append(line)
     for name, value in updates.items():
         if name not in seen:
             out.append(f"{name}={value}")
-    with open(env_path, "w", encoding="utf-8") as fh:
+    tmp = env_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out) + "\n")
     try:
-        os.chmod(env_path, 0o600)
+        os.chmod(tmp, 0o600)
     except OSError:
         pass
+    os.replace(tmp, env_path)
     for name, value in updates.items():
         os.environ[name] = value
 
 
+_restart_lock = threading.Lock()
+_restarting = False
+
+
 def restart_server():
-    """Spawn a fresh copy of this server, then exit this one."""
+    """Spawn a fresh copy of this server, then exit this one.
+    Guarded so double-pressing Done cannot spawn two children."""
+    global _restarting
+    with _restart_lock:
+        if _restarting:
+            return
+        _restarting = True
+
     def _restart():
         time.sleep(0.6)
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "--restarted"],
@@ -509,8 +732,8 @@ def setup_html():
               {'checked' if enabled else ''}> {html.escape(info['name'])}
               <span class="badge">{html.escape(info['badge'])}</span></label>
             <span class="order">
-              <button type="button" onclick="move(this,-1)" title="Move up">↑</button>
-              <button type="button" onclick="move(this,1)" title="Move down">↓</button>
+              <button type="button" onclick="move(this,-1)" title="Move up" aria-label="Move provider up">↑</button>
+              <button type="button" onclick="move(this,1)" title="Move down" aria-label="Move provider down">↓</button>
             </span>
           </div>
           <p>{html.escape(info['desc'])} · {status}</p>
@@ -525,7 +748,7 @@ def setup_html():
                  placeholder="model ID (from the provider catalog)">
         </section>""")
     return f"""<!doctype html>
-<html lang="bn"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Switchyard — Setup</title>
 <style>
@@ -552,10 +775,11 @@ def setup_html():
 <h1>Switchyard — Setup</h1>
 <p>For each provider you want to use, click <b>Get an API key</b>, create an account on that provider's site, then paste your key here. Use the arrows to set the order — the top provider is tried first, and if it errors or is rate-limited (429) the router automatically falls back to the next one. Untick anything you do not want. Press <b>Done</b> to save and restart the server.</p>
 <p class="muted">Gateway key (for Claude Code):
-<code id="gwkey">{html.escape(GATEWAY_API_KEY)}</code>
-<button type="button" onclick="navigator.clipboard.writeText(document.getElementById('gwkey').textContent)">Copy</button></p>
+<code id="gwkey">••••••••••••••••</code>
+<button type="button" onclick="revealKey()">Reveal</button>
+<button type="button" onclick="copyKey()">Copy</button></p>
 <div id="cards">{''.join(cards)}</div>
-<div id="msg"></div>
+<div id="msg" role="status" aria-live="polite"></div>
 <div id="donebar">
   <button id="done" onclick="done()">✓ Done — Save &amp; Restart</button>
   <button id="claude" onclick="openClaude()" style="display:none">Open Claude Code</button>
@@ -585,6 +809,21 @@ async function post(path, body) {{
     body: JSON.stringify(body)}});
   return [r.status, await r.json().catch(() => ({{}}))];
 }}
+let revealedKey = '';
+async function fetchKey() {{
+  if (revealedKey) return revealedKey;
+  const [status, data] = await post('/setup/reveal-key', {{}});
+  if (data.ok) {{ revealedKey = data.gateway_api_key; }}
+  return revealedKey;
+}}
+async function revealKey() {{
+  const key = await fetchKey();
+  document.getElementById('gwkey').textContent = key || 'could not load key';
+}}
+async function copyKey() {{
+  const key = await fetchKey();
+  if (key) navigator.clipboard.writeText(key);
+}}
 async function testProvider(btn) {{
   const card = btn.closest('.card');
   const out = card.querySelector('.result');
@@ -601,13 +840,25 @@ async function done() {{
   if (bad.length) {{ msg.textContent = 'Enter a model ID for: ' + bad.map(i=>i.provider).join(', '); return; }}
   if (!items.some(i => i.enabled)) {{ msg.textContent = 'Enable at least one provider.'; return; }}
   msg.textContent = 'Saving… restarting server…';
+  document.getElementById('done').disabled = true;
   const [status, data] = await post('/setup/save', {{providers: items}});
-  if (!data.ok) {{ msg.textContent = '✗ ' + (data.error || status); return; }}
+  if (!data.ok) {{
+    msg.textContent = '✗ ' + (data.error || status);
+    document.getElementById('done').disabled = false;
+    return;
+  }}
+  let healthy = false;
   for (let i = 0; i < 30; i++) {{
     await new Promise(r => setTimeout(r, 700));
-    try {{ const h = await fetch('/health'); if (h.ok) break; }} catch (e) {{}}
+    try {{ const h = await fetch('/health'); if (h.ok) {{ healthy = true; break; }} }} catch (e) {{}}
   }}
-  msg.innerHTML = '✓ Done! Smart routing is on: <b>' + data.chain.join(' → ') + '</b>';
+  if (!healthy) {{
+    msg.textContent = '✗ Saved, but the server did not come back. ' +
+      'Check the server window / restart it manually, then reload this page.';
+    document.getElementById('done').disabled = false;
+    return;
+  }}
+  msg.textContent = '✓ Done! Smart routing is on: ' + data.chain.join(' → ');
   document.getElementById('claude').style.display = 'inline-block';
   window.scrollTo(0, document.body.scrollHeight);
 }}
@@ -624,49 +875,229 @@ async function openClaude() {{
 # HTTP handler
 # --------------------------------------------------------------------------
 
+class BodyTooLarge(Exception):
+    pass
+
+
+_handler_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLERS)
+
+_SECURITY_HEADERS = (
+    ("Content-Security-Policy",
+     "default-src 'none'; script-src 'unsafe-inline'; "
+     "style-src 'unsafe-inline'; connect-src 'self'; img-src data:; "
+     "base-uri 'none'; frame-ancestors 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 15  # seconds; bounds slow-loris reads on accepted sockets
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(15)
+        except OSError:
+            pass
+        self._head_only = False
+        self._response_started = False
+
+    def handle(self):
+        if not _handler_semaphore.acquire(blocking=False):
+            try:
+                body = b'{"error":{"message":"Too many concurrent requests.",' \
+                       b'"type":"gateway_error"}}'
+                self.wfile.write(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Retry-After: 5\r\n"
+                    b"Content-Length: " + str(len(body)).encode() +
+                    b"\r\nConnection: close\r\n\r\n" + body)
+                self.wfile.flush()
+            except OSError:
+                pass
+            self.close_connection = True
+            return
+        try:
+            super().handle()
+        finally:
+            _handler_semaphore.release()
 
     def log_message(self, fmt, *args):  # never log prompts or keys
         sys.stderr.write("%s %s\n" % (self.command, self.path))
 
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self._response_started = True
+        for name, value in _SECURITY_HEADERS:
+            self.send_header(name, value)
+
+    # -- dispatch: Host validation + never drop a connection silently ----
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        if host.startswith("[::1]"):
+            rest = host[len("[::1]"):]
+            return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+        name, sep, port = host.rpartition(":")
+        if sep and port.isdigit():
+            host = name
+        elif sep:
+            return False
+        return host in ("127.0.0.1", "localhost")
+
+    def _dispatch(self, fn):
+        self._response_started = False
+        try:
+            if not self._host_ok():
+                # DNS-rebinding defence: a rebound evil.example page is
+                # same-origin to 127.0.0.1 but still sends its own Host.
+                return self.error_json(
+                    421, "Misdirected request: use http://127.0.0.1 "
+                         "or http://localhost.")
+            fn()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            if not self._response_started:
+                try:
+                    self.error_json(408, "Request timed out.")
+                except OSError:
+                    pass
+        except Exception as exc:  # always answer with JSON, never hang up
+            sys.stderr.write(f"error: {self.command} {self.path} "
+                             f"{type(exc).__name__}\n")
+            self.close_connection = True
+            if not self._response_started:
+                try:
+                    self.error_json(500, "Internal gateway error.")
+                except OSError:
+                    pass
+
+    def do_GET(self):
+        self._dispatch(self._do_GET)
+
+    def do_POST(self):
+        self._dispatch(self._do_POST)
+
     def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self._head_only = True
+        self._dispatch(self._do_GET)
+
+    def _method_not_allowed(self):
+        self.error_json(405, "Method not allowed.")
+
+    def do_PUT(self):
+        self._dispatch(self._method_not_allowed)
+
+    def do_DELETE(self):
+        self._dispatch(self._method_not_allowed)
+
+    def do_PATCH(self):
+        self._dispatch(self._method_not_allowed)
+
+    def do_OPTIONS(self):
+        self._dispatch(self._method_not_allowed)
 
     # -- helpers -----------------------------------------------------------
-    def send_json(self, status, payload):
+    def send_json(self, status, payload, extra_headers=None):
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, str(value))
         self.end_headers()
-        self.wfile.write(body)
+        if not self._head_only:
+            self.wfile.write(body)
 
-    def error_json(self, status, message, anthropic=False):
+    def error_json(self, status, message, anthropic=False, extra_headers=None):
         if anthropic:
             self.send_json(status, {"type": "error", "error": {
-                "type": "api_error", "message": message}})
+                "type": "api_error", "message": message}},
+                extra_headers=extra_headers)
         else:
             self.send_json(status, {"error": {"message": message,
-                                               "type": "gateway_error"}})
+                                               "type": "gateway_error"}},
+                           extra_headers=extra_headers)
+
+    def _failure_response(self, exc, anthropic=False):
+        # Upstream 4xx (dead key, missing model) must not look like the
+        # client's own credential failure: map to 502. 429 only when
+        # every candidate was rate-limited (decided in call_with_fallback).
+        status = exc.status if exc.status in (400, 429, 503) else 502
+        headers = {}
+        if status == 429:
+            headers["Retry-After"] = exc.retry_after or COOLDOWN_SECONDS
+        self.error_json(status, redact(exc.body), anthropic=anthropic,
+                        extra_headers=headers)
 
     def authorised(self):
-        return (self.headers.get("Authorization", "") == f"Bearer {GATEWAY_API_KEY}"
-                or self.headers.get("x-api-key", "") == GATEWAY_API_KEY)
+        auth = self.headers.get("Authorization")
+        api_key = self.headers.get("x-api-key")
+        if auth is None and api_key is None:
+            return False
+        if auth is not None and secrets.compare_digest(
+                auth, f"Bearer {GATEWAY_API_KEY}"):
+            return True
+        return api_key is not None and secrets.compare_digest(
+            api_key, GATEWAY_API_KEY)
 
     def read_json_body(self):
-        length = int(self.headers.get("Content-Length", "0"))
+        if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+            raise ValueError("chunked request bodies are not supported")
+        raw_length = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            raise ValueError("invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise BodyTooLarge()
         return json.loads(self.rfile.read(length) or b"{}")
 
+    def _read_req(self, anthropic=False):
+        """Parsed JSON object body, or None after sending an error."""
+        try:
+            req = self.read_json_body()
+        except BodyTooLarge:
+            self.close_connection = True
+            self.error_json(413, "Request body too large.",
+                            anthropic=anthropic)
+            return None
+        except (ValueError, json.JSONDecodeError):
+            self.error_json(400, "Request body must be valid JSON.",
+                            anthropic=anthropic)
+            return None
+        if not isinstance(req, dict):
+            self.error_json(400, "Request body must be a JSON object.",
+                            anthropic=anthropic)
+            return None
+        if "model" in req and not isinstance(req["model"], str):
+            self.error_json(400, "model must be a string.",
+                            anthropic=anthropic)
+            return None
+        if "messages" in req and not isinstance(req["messages"], list):
+            self.error_json(400, "messages must be a list.",
+                            anthropic=anthropic)
+            return None
+        return req
+
     # -- GET ---------------------------------------------------------------
-    def do_GET(self):
+    def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if path == "/health":
+            now = time.monotonic()
             with _cooldown_lock:
-                cooling = {m: max(0, int(until - time.time()))
-                           for m, until in _cooldowns.items() if until > time.time()}
+                _prune_cooldowns(now)
+                cooling = {m: max(0, int(until - now))
+                           for m, until in _cooldowns.items() if until > now}
             self.send_json(200, {"status": "ok",
                                  "providers": configured_providers(),
                                  "fallback_chain": FALLBACK_CHAIN,
@@ -693,7 +1124,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not self._head_only:
+                self.wfile.write(body)
         else:
             self.error_json(404, "Not found.")
 
@@ -701,18 +1133,21 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] in ("127.0.0.1", "::1")
 
     # -- POST --------------------------------------------------------------
-    def do_POST(self):
+    def _do_POST(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
         if path.startswith("/setup/"):
             return self._setup_post(path)
         if not self.authorised():
             return self.error_json(401, "Invalid or missing gateway API key.",
                                    anthropic=path.startswith("/v1/messages"))
-        try:
-            req = self.read_json_body()
-        except (ValueError, json.JSONDecodeError):
-            return self.error_json(400, "Request body must be valid JSON.")
+        req = self._read_req(anthropic=path.startswith("/v1/messages"))
+        if req is None:
+            return
         if path == "/admin/generate-key":
+            if _KEY_FROM_ENV:
+                return self.error_json(
+                    409, "GATEWAY_API_KEY is set in .env and takes "
+                         "precedence; edit .env and restart to rotate.")
             self.send_json(200, {"gateway_api_key": rotate_gateway_key(),
                                  "note": "Old key no longer works. Update Claude Code."})
         elif path == "/v1/messages/count_tokens":
@@ -726,56 +1161,83 @@ class Handler(BaseHTTPRequestHandler):
             self.error_json(404, "Not found. Use /v1/messages or /v1/chat/completions.")
 
     def _setup_post(self, path):
-        # Local-only, and require our custom header so random websites
-        # cannot POST to the setup endpoints from the user's browser.
+        # Local-only, Host-validated in _dispatch, and require our custom
+        # header so random websites cannot POST here from the browser.
         if not self._is_loopback() or self.headers.get("X-Setup") != "1":
             return self.error_json(403, "Setup is only available from this computer.")
-        try:
-            req = self.read_json_body()
-        except (ValueError, json.JSONDecodeError):
-            return self.error_json(400, "Request body must be valid JSON.")
+        req = self._read_req()
+        if req is None:
+            return
+
+        if path == "/setup/reveal-key":
+            self.send_json(200, {"ok": True,
+                                 "gateway_api_key": GATEWAY_API_KEY})
+            return
 
         if path == "/setup/test":
             provider = req.get("provider", "")
-            model = (req.get("model") or "").strip()
-            if provider not in PROVIDERS or not model:
-                return self.send_json(200, {"ok": False, "error": "model ID required"})
+            model = (req.get("model") or "").strip() \
+                if isinstance(req.get("model"), str) else ""
+            if provider not in PROVIDERS or not valid_model_id(model):
+                return self.send_json(200, {"ok": False,
+                                            "error": "valid model ID required"})
             env_var = PROVIDERS[provider][1]
-            old_key = os.environ.get(env_var, "") if env_var else ""
-            if env_var and req.get("key"):
-                os.environ[env_var] = req["key"].strip()
+            test_key = req.get("key").strip() \
+                if isinstance(req.get("key"), str) and req.get("key").strip() else None
             try:
                 resp = call_upstream(f"{provider}/{model}", {
                     "messages": [{"role": "user", "content": "hi"}],
-                    "max_tokens": 1, "stream": False})
+                    "max_tokens": 1, "stream": False},
+                    key_override=test_key, record_cooldown=False)
                 resp.read()
                 resp.close()
                 self.send_json(200, {"ok": True})
             except UpstreamFailure as exc:
                 self.send_json(200, {"ok": False,
-                                     "error": f"{exc.status}: {exc.body[:160]}"})
-            finally:
-                if env_var:
-                    os.environ[env_var] = old_key
+                                     "error": f"provider returned {exc.status}"})
             return
 
         if path == "/setup/save":
             global FALLBACK_CHAIN
+            items = req.get("providers")
+            if not isinstance(items, list):
+                return self.send_json(200, {"ok": False,
+                                            "error": "providers list required"})
             updates, chain = {}, []
-            for item in req.get("providers", []):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
                 provider = item.get("provider", "")
                 if provider not in PROVIDERS:
                     continue
                 env_var = PROVIDERS[provider][1]
-                if env_var and (item.get("key") or "").strip():
-                    updates[env_var] = item["key"].strip()
-                if item.get("enabled") and (item.get("model") or "").strip():
-                    chain.append(f"{provider}/{item['model'].strip()}")
+                key = item.get("key").strip() \
+                    if isinstance(item.get("key"), str) else ""
+                if env_var and key:
+                    updates[env_var] = key
+                if item.get("enabled"):
+                    model = item.get("model").strip() \
+                        if isinstance(item.get("model"), str) else ""
+                    if not valid_model_id(model):
+                        return self.send_json(200, {
+                            "ok": False,
+                            "error": f"invalid model ID for {provider}"})
+                    chain.append(f"{provider}/{model}")
+            # Preserve hand-configured entries whose provider has no
+            # wizard card, instead of silently deleting them.
+            card_ids = {info["id"] for info in PROVIDER_INFO}
+            for entry in FALLBACK_CHAIN:
+                if "/" in entry and entry.split("/", 1)[0] not in card_ids \
+                        and entry not in chain:
+                    chain.append(entry)
             if not chain:
                 return self.send_json(200, {"ok": False,
                                             "error": "enable at least one provider"})
             updates["FALLBACK_CHAIN"] = ",".join(chain)
-            save_env(updates)
+            try:
+                save_env(updates)
+            except ValueError as exc:
+                return self.send_json(200, {"ok": False, "error": str(exc)})
             FALLBACK_CHAIN = chain
             self.send_json(200, {"ok": True, "chain": chain,
                                  "note": "Saved. Server restarting."})
@@ -790,39 +1252,67 @@ class Handler(BaseHTTPRequestHandler):
 
         self.error_json(404, "Not found.")
 
+    def _write_chunk(self, data):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
     def _openai_chat(self, req):
+        if not req.get("stream"):
+            try:
+                _model_id, data = call_with_fallback(
+                    req.get("model", "auto"), req, validate_json=True)
+            except UpstreamFailure as exc:
+                return self._failure_response(exc)
+            return self.send_json(200, data)
         try:
             _model_id, resp = call_with_fallback(req.get("model", "auto"), req)
         except UpstreamFailure as exc:
-            return self.error_json(exc.status if exc.status >= 400 else 502, exc.body)
+            return self._failure_response(exc)
         with resp:
             self.send_response(resp.status)
             self.send_header("Content-Type",
                              resp.headers.get("Content-Type", "application/json"))
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            while True:
-                chunk = resp.read(8192)
-                if not chunk:
-                    break
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                self.wfile.flush()
+            saw_done = False
+            stream_error = False
+            try:
+                while True:
+                    chunk = resp.read(8192)
+                    if not chunk:
+                        break
+                    if b"[DONE]" in chunk:
+                        saw_done = True
+                    self._write_chunk(chunk)
+            except (http.client.HTTPException, ssl.SSLError, OSError,
+                    TimeoutError):
+                stream_error = True
+            if stream_error or not saw_done:
+                error = {"error": {"message": "upstream stream ended "
+                                              "prematurely",
+                                   "type": "api_error"}}
+                self._write_chunk(
+                    f"data: {json.dumps(error)}\n\n".encode())
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
 
     def _anthropic_messages(self, req):
         payload = anthropic_to_openai(req)
-        try:
-            model_id, resp = call_with_fallback(req.get("model", "auto"), payload)
-        except UpstreamFailure as exc:
-            return self.error_json(exc.status if exc.status >= 400 else 502,
-                                   exc.body, anthropic=True)
-        with resp:
-            if req.get("stream"):
+        if req.get("stream"):
+            try:
+                model_id, resp = call_with_fallback(
+                    req.get("model", "auto"), payload)
+            except UpstreamFailure as exc:
+                return self._failure_response(exc, anthropic=True)
+            with resp:
                 self._stream_anthropic(resp, model_id)
-            else:
-                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
-                self.send_json(200, openai_to_anthropic(data, model_id))
+        else:
+            try:
+                model_id, data = call_with_fallback(
+                    req.get("model", "auto"), payload, validate_json=True)
+            except UpstreamFailure as exc:
+                return self._failure_response(exc, anthropic=True)
+            self.send_json(200, openai_to_anthropic(data, model_id))
 
     def _stream_anthropic(self, resp, model_id):
         self.send_response(200)
@@ -833,8 +1323,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def send(event, data):
             chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-            self.wfile.flush()
+            self._write_chunk(chunk)
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         send("message_start", {"type": "message_start", "message": {
@@ -846,8 +1335,11 @@ class Handler(BaseHTTPRequestHandler):
         block_index = -1
         open_block = None          # "text" or tool-call key
         tool_blocks = {}           # upstream tool index -> block index
-        finish_reason = "stop"
+        finish_reason = None
+        saw_done = False
+        stream_error = False
         output_chars = 0
+        usage_tokens = None
 
         def close_block():
             nonlocal open_block
@@ -856,65 +1348,115 @@ class Handler(BaseHTTPRequestHandler):
                      {"type": "content_block_stop", "index": block_index})
                 open_block = None
 
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            choice = (chunk.get("choices") or [{}])[0]
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
-            delta = choice.get("delta", {})
-            if delta.get("content"):
-                if open_block != "text":
-                    close_block()
-                    block_index += 1
-                    open_block = "text"
-                    send("content_block_start", {"type": "content_block_start",
-                         "index": block_index,
-                         "content_block": {"type": "text", "text": ""}})
-                output_chars += len(delta["content"])
-                send("content_block_delta", {"type": "content_block_delta",
-                     "index": block_index,
-                     "delta": {"type": "text_delta", "text": delta["content"]}})
-            for call in delta.get("tool_calls") or []:
-                idx = call.get("index", 0)
-                fn = call.get("function", {})
-                if idx not in tool_blocks:
-                    close_block()
-                    block_index += 1
-                    tool_blocks[idx] = block_index
-                    open_block = f"tool:{idx}"
-                    send("content_block_start", {"type": "content_block_start",
-                         "index": block_index,
-                         "content_block": {"type": "tool_use",
-                                           "id": call.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
-                                           "name": fn.get("name", ""), "input": {}}})
-                if fn.get("arguments"):
-                    output_chars += len(fn["arguments"])
+        try:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if isinstance(chunk.get("usage"), dict):
+                    usage_tokens = chunk["usage"].get("completion_tokens")
+                choices = chunk.get("choices")
+                choice = choices[0] if isinstance(choices, list) and choices \
+                    and isinstance(choices[0], dict) else {}
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta") \
+                    if isinstance(choice.get("delta"), dict) else {}
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    if open_block != "text":
+                        close_block()
+                        block_index += 1
+                        open_block = "text"
+                        send("content_block_start", {"type": "content_block_start",
+                             "index": block_index,
+                             "content_block": {"type": "text", "text": ""}})
+                    output_chars += len(content)
                     send("content_block_delta", {"type": "content_block_delta",
-                         "index": tool_blocks[idx],
-                         "delta": {"type": "input_json_delta",
-                                   "partial_json": fn["arguments"]}})
+                         "index": block_index,
+                         "delta": {"type": "text_delta", "text": content}})
+                for call in delta.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    idx = call.get("index", 0)
+                    fn = call.get("function") \
+                        if isinstance(call.get("function"), dict) else {}
+                    if idx not in tool_blocks:
+                        close_block()
+                        block_index += 1
+                        tool_blocks[idx] = block_index
+                        open_block = f"tool:{idx}"
+                        send("content_block_start", {"type": "content_block_start",
+                             "index": block_index,
+                             "content_block": {"type": "tool_use",
+                                               "id": call.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                                               "name": fn.get("name", ""), "input": {}}})
+                    arguments = fn.get("arguments")
+                    if isinstance(arguments, str) and arguments:
+                        output_chars += len(arguments)
+                        send("content_block_delta", {"type": "content_block_delta",
+                             "index": tool_blocks[idx],
+                             "delta": {"type": "input_json_delta",
+                                       "partial_json": arguments}})
+        except (http.client.HTTPException, ssl.SSLError, OSError,
+                TimeoutError):
+            stream_error = True
+
         close_block()
-        send("message_delta", {"type": "message_delta",
-             "delta": {"stop_reason": _STOP_REASONS.get(finish_reason, "end_turn"),
-                       "stop_sequence": None},
-             "usage": {"output_tokens": max(1, output_chars // 4)}})
-        send("message_stop", {"type": "message_stop"})
+        if stream_error or not (saw_done or finish_reason):
+            # Never report a truncated stream as a successful completion:
+            # the agent would keep editing files on half an answer.
+            record_failure(model_id, 502)
+            send("error", {"type": "error", "error": {
+                "type": "api_error",
+                "message": "upstream stream ended prematurely"}})
+        else:
+            send("message_delta", {"type": "message_delta",
+                 "delta": {"stop_reason": _STOP_REASONS.get(finish_reason, "end_turn"),
+                           "stop_sequence": None},
+                 "usage": {"output_tokens": usage_tokens
+                           or max(1, output_chars // 4)}})
+            send("message_stop", {"type": "message_stop"})
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
 
+class GatewayServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # Windows SO_REUSEADDR permits binding a live port, which breaks
+    # restart detection there; keep reuse only where it is safe.
+    allow_reuse_address = os.name != "nt"
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError,
+                            TimeoutError, socket.timeout)):
+            sys.stderr.write(f"connection closed: {type(exc).__name__}\n")
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     if "--generate-key" in sys.argv:
+        if _KEY_FROM_ENV:
+            raise SystemExit(
+                "Error: GATEWAY_API_KEY is set in .env and takes "
+                "precedence over .gateway_key. Edit .env, then restart "
+                "the server (a running server keeps its old key).")
         print(rotate_gateway_key())
+        print("Restart the server for the new key to take effect.",
+              file=sys.stderr)
         return
     if "--restarted" in sys.argv:
         time.sleep(1.0)  # let the old process release the port
@@ -922,7 +1464,7 @@ def main():
         raise SystemExit("Error: Python 3.9 or newer is required. "
                          f"You are running {sys.version.split()[0]}.")
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = GatewayServer((HOST, PORT), Handler)
     except OSError as exc:
         raise SystemExit(
             f"Error: could not start on http://{HOST}:{PORT} ({exc}). "
