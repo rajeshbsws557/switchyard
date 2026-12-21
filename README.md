@@ -1,5 +1,7 @@
 # Switchyard
 
+> **The gateway you can read in one sitting and run in one minute.**
+
 A local AI gateway for Claude Code with provider fallback. It runs on your
 own computer, exposes one endpoint and one auto-generated gateway key, and
 routes requests across your own provider accounts (OpenRouter, Requesty,
@@ -10,6 +12,28 @@ tries the next provider in your chain and puts the failing one on cooldown.
 Pure Python 3 standard library — no `pip install`, no VPS, no account with
 this project. Your keys never leave your machine except to the providers
 you configure.
+
+## Why Switchyard? How it differs
+
+Most LLM gateways are built for teams: LiteLLM and Bifrost add budgets, virtual keys and load balancing, but they bring databases, Docker and configuration you operate. Hosted routers such as Portkey and OpenRouter remove the servers, but your keys and traffic leave your machine and you pay their fees. Claude Code Router is the closest cousin — a local gateway for one developer.
+
+Switchyard takes the smallest useful slice of that idea, for one developer on one machine:
+
+- **Zero dependencies.** One Python file, standard library only. No `pip install`, no Docker, no database, no Node.
+- **Setup wizard for non-experts.** Paste provider keys into a web page, set the fallback order with arrows, press Done. No YAML to learn.
+- **Windows-first.** `.bat` launchers, tested on Windows, where most gateways treat it as an afterthought.
+- **Keys stay on localhost.** No hosted account, no telemetry, and the whole gateway is auditable in a single file.
+
+| | Switchyard | LiteLLM | Bifrost | Portkey / OpenRouter | Claude Code Router |
+|---|---|---|---|---|---|
+| Built for | One developer, one machine | Teams | Teams | Anyone (hosted) | One developer |
+| Runs | Localhost, one Python file | Your servers + database | Your servers (Go) | Their cloud | Localhost |
+| Dependencies | None (Python stdlib) | Python packages, Postgres/Redis for full features | Go binary / Docker | None (account + fees) | Node / desktop app |
+| Setup | Web wizard, paste keys | Config files | Config / dashboard | Sign up | Config files |
+| Keys | Never leave your machine | Your infrastructure | Your infrastructure | Leave your machine | Your machine |
+| Budgets / analytics / load balancing | No | Yes | Yes | Yes | Partial |
+
+Honest limits: Switchyard supports fewer providers than the big gateways, has no budgets, analytics or load balancing, and is single-user by design. If you need team governance or high-throughput routing, use LiteLLM or Bifrost. If you want a local fallback chain for Claude Code that you can read end to end and run in a minute, that is exactly what Switchyard is for.
 
 ## Requirements
 
