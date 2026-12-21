@@ -1,4 +1,4 @@
-# Rajesh AI Router
+# Switchyard
 
 A local AI gateway for Claude Code with provider fallback. It runs on your
 own computer, exposes one endpoint and one auto-generated gateway key, and
@@ -23,7 +23,7 @@ you configure.
 
 ```mermaid
 flowchart LR
-    CC[Claude Code<br/>Anthropic format] -->|POST /v1/messages| R[Rajesh AI Router<br/>127.0.0.1:8787]
+    CC[Claude Code<br/>Anthropic format] -->|POST /v1/messages| R[Switchyard<br/>127.0.0.1:8787]
     OC[Other clients<br/>OpenAI format] -->|POST /v1/chat/completions| R
     R -->|model=auto: try in order| P1[Provider 1<br/>your API key]
     R -.->|on error / 429 + cooldown| P2[Provider 2]
@@ -40,8 +40,8 @@ flowchart LR
 ## Quick start
 
 ```bash
-git clone https://github.com/rajeshbsws557/rajesh-ai-router.git
-cd rajesh-ai-router
+git clone https://github.com/rajeshbsws557/switchyard.git
+cd switchyard
 ```
 
 
