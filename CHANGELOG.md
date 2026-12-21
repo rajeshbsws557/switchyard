@@ -1,0 +1,48 @@
+# Changelog
+
+## 2026-12-21 — Security & reliability hardening
+
+External audit findings P0+P1 fixed, with a stdlib `unittest` suite
+(`tests/`, fake loopback upstream — no real provider calls) and CI on
+Python 3.9 / 3.11 / 3.13.
+
+Security:
+- Empty/truncated `.gateway_key` no longer yields an empty gateway key
+  (which authenticated requests with no `x-api-key` header); a fresh key
+  is generated. Short `GATEWAY_API_KEY` values are refused at startup.
+  Auth comparison is constant-time; missing auth headers are rejected.
+- `Host` header is validated on every route (127.0.0.1 / localhost /
+  [::1] only, else 421), closing the DNS-rebinding path to the setup
+  wizard. Security headers added; the gateway key is no longer rendered
+  into the setup page HTML (explicit Reveal click only).
+- Model IDs are charset-validated and `.env` writes reject newline
+  injection and are atomic (tmp + replace), so a crafted model ID cannot
+  inject config lines or a crash cannot shred saved keys.
+- Upstream error bodies are never forwarded to clients or logs (they can
+  echo key prefixes); upstream 4xx maps to 502 instead of looking like
+  the client's own credential failure. 429 is returned only when every
+  candidate was rate-limited, with `Retry-After`.
+
+Reliability:
+- A stream that ends without a terminal finish reason / `[DONE]`, or
+  dies mid-response, now emits an explicit `event: error` — never a
+  fake `end_turn` / `message_stop` on a truncated answer.
+- Malformed HTTP 200 upstream bodies (e.g. HTML challenge pages) are
+  detected before committing and fall back to the next provider.
+  Non-object bodies, non-string models, `usage: null`, and other bad
+  shapes return JSON errors instead of dropping the connection.
+- Circuit breaker: 401/403/404/5xx cool down with capped exponential
+  backoff (previously only 429 did). `Retry-After: 0` means no cooldown
+  (was 300s); HTTP-date form parsed; cooldowns capped at 900s, pruned,
+  and measured on a monotonic clock. A per-request deadline
+  (`REQUEST_DEADLINE_SECONDS`, default 120) bounds the whole chain.
+- Setup wizard: OpenAI card added (9 providers, matching the router);
+  hand-configured chain entries with no wizard card are preserved on
+  save instead of silently deleted; Done verifies `/health` before
+  claiming success; chain text uses `textContent`, not `innerHTML`;
+  provider Test no longer mutates global env or poisons cooldowns.
+- `HEAD` is routed (unknown paths 404, was blanket 200). Request bodies
+  are capped at 8 MB (413), accepted sockets time out, and handler
+  concurrency is bounded. Numeric config is range-validated.
+- `--generate-key` / `/admin/generate-key` now refuse when
+  `GATEWAY_API_KEY` in `.env` owns the key, instead of silently no-oping.
