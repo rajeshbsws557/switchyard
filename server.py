@@ -54,10 +54,20 @@ def load_dotenv(path):
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
+def _env_int(name, default):
+    raw = os.environ.get(name, str(default))
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(
+            f"Error: {name} must be a whole number, got {raw!r}. "
+            f"Fix it in your .env file (example: {name}={default}).")
+
+
 HOST = os.environ.get("HOST", "127.0.0.1")
-PORT = int(os.environ.get("PORT", "8787"))
-UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT_SECONDS", "180"))
-COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))
+PORT = _env_int("PORT", 8787)
+UPSTREAM_TIMEOUT = _env_int("UPSTREAM_TIMEOUT_SECONDS", 180)
+COOLDOWN_SECONDS = _env_int("COOLDOWN_SECONDS", 300)
 
 # provider -> (default OpenAI-compatible base URL, env var holding the key)
 _PROVIDER_DEFAULTS = {
@@ -908,7 +918,16 @@ def main():
         return
     if "--restarted" in sys.argv:
         time.sleep(1.0)  # let the old process release the port
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    if sys.version_info < (3, 9):
+        raise SystemExit("Error: Python 3.9 or newer is required. "
+                         f"You are running {sys.version.split()[0]}.")
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as exc:
+        raise SystemExit(
+            f"Error: could not start on http://{HOST}:{PORT} ({exc}). "
+            "Is another copy of the router already running? "
+            "Stop it, or set a different PORT in .env.")
     print(f"Rajesh AI Router: http://{HOST}:{PORT}")
     print(f"Setup wizard:    http://{HOST}:{PORT}/setup")
     print(f"Gateway API key: {GATEWAY_API_KEY}"
