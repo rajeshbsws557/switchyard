@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-22 — Tool-result fidelity (day 1/30)
+
+- Anthropic `tool_result` blocks with `is_error: true` now reach
+  OpenAI-compatible upstreams with an `Error: ` prefix (the OpenAI
+  tool role has no error flag; previously a failed tool looked like a
+  successful one). Image blocks inside a tool result (e.g. a
+  screenshot) are no longer silently dropped: they are forwarded in a
+  following user message, since OpenAI tool messages are text-only.
+- Image translation is shared and stricter: `url` image sources are
+  forwarded (http/https only), and an unrecognised base64
+  `media_type` falls back to `image/png` instead of being passed
+  through into the data URL.
+- 3 new tests (33 total). No config or API changes.
+
 ## 2026-12-21 — Security & reliability hardening
 
 External audit findings P0+P1 fixed, with a stdlib `unittest` suite
