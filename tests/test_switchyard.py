@@ -408,6 +408,59 @@ class SwitchyardTest(unittest.TestCase):
             self.mod._env_int("PORT", 8787, 1, 65535) \
                 if False else self._bad_port()
 
+    # Tool-result fidelity: is_error + images (Anthropic -> OpenAI)
+    def test_tool_result_is_error_prefixed(self):
+        payload = self.mod.anthropic_to_openai({"messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "is_error": True, "content": "boom"}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2",
+                 "content": [{"type": "text", "text": "fine"}]}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t3",
+                 "is_error": True, "content": []}]},
+        ]})
+        contents = [m["content"] for m in payload["messages"]
+                    if m["role"] == "tool"]
+        self.assertEqual(contents,
+                         ["Error: boom", "fine", "Error: (no output)"])
+
+    def test_tool_result_image_not_dropped(self):
+        payload = self.mod.anthropic_to_openai({"messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "screenshot:"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png",
+                        "data": "aGVsbG8="}}]}]},
+        ]})
+        self.assertEqual(payload["messages"][0]["role"], "tool")
+        self.assertEqual(payload["messages"][0]["content"], "screenshot:")
+        image_msg = payload["messages"][1]
+        self.assertEqual(image_msg["role"], "user")
+        self.assertEqual(image_msg["content"][1]["image_url"]["url"],
+                         "data:image/png;base64,aGVsbG8=")
+
+    def test_image_url_source_and_bad_media_type(self):
+        payload = self.mod.anthropic_to_openai({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image", "source": {
+                    "type": "url", "url": "https://example.com/a.png"}},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "text/html",
+                    "data": "aGVsbG8="}},
+                {"type": "image", "source": {
+                    "type": "url", "url": "javascript:alert(1)"}},
+            ]},
+        ]})
+        parts = payload["messages"][0]["content"]
+        urls = [p["image_url"]["url"] for p in parts
+                if p["type"] == "image_url"]
+        self.assertEqual(urls, ["https://example.com/a.png",
+                                "data:image/png;base64,aGVsbG8="])
+
     def _bad_port(self):
         os.environ["PORT"] = "-1"
         try:
