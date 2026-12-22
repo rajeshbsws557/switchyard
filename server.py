@@ -484,6 +484,26 @@ def _text_of(blocks):
                    and isinstance(b.get("text"), str))
 
 
+def _image_part(block):
+    """Anthropic image block -> OpenAI image_url part, or None.
+
+    Handles base64 and url sources; anything else is dropped rather
+    than forwarded in a shape upstreams would reject."""
+    src = block.get("source") if isinstance(block.get("source"), dict) else {}
+    if src.get("type") == "base64" and isinstance(src.get("data"), str) \
+            and src["data"]:
+        media = src.get("media_type")
+        if media not in ("image/jpeg", "image/png", "image/gif",
+                         "image/webp"):
+            media = "image/png"
+        return {"type": "image_url", "image_url": {
+            "url": f"data:{media};base64,{src['data']}"}}
+    if src.get("type") == "url" and isinstance(src.get("url"), str) \
+            and src["url"].startswith(("https://", "http://")):
+        return {"type": "image_url", "image_url": {"url": src["url"]}}
+    return None
+
+
 def anthropic_to_openai(req):
     messages = []
     system_text = _text_of(req.get("system"))
@@ -497,6 +517,7 @@ def anthropic_to_openai(req):
             messages.append({"role": role, "content": content})
             continue
         text_parts, tool_calls, tool_results, images = [], [], [], []
+        tool_images = []
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
@@ -511,17 +532,36 @@ def anthropic_to_openai(req):
                                  "arguments": json.dumps(block.get("input", {}))},
                 })
             elif btype == "tool_result":
+                # OpenAI tool messages are text-only and have no error
+                # flag, so preserve Anthropic semantics explicitly:
+                # is_error becomes an "Error: " prefix, and image blocks
+                # (e.g. screenshots) ride in a following user message
+                # instead of being silently dropped.
+                content = block.get("content")
+                text = _text_of(content)
+                if isinstance(content, list):
+                    for inner in content:
+                        if isinstance(inner, dict) \
+                                and inner.get("type") == "image":
+                            part = _image_part(inner)
+                            if part:
+                                tool_images.append(part)
+                if block.get("is_error") is True:
+                    text = "Error: " + text if text else "Error: (no output)"
                 tool_results.append({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id", ""),
-                    "content": _text_of(block.get("content")) or "(no output)",
+                    "content": text or "(no output)",
                 })
             elif btype == "image":
-                src = block.get("source") if isinstance(block.get("source"), dict) else {}
-                if src.get("type") == "base64":
-                    images.append({"type": "image_url", "image_url": {
-                        "url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"}})
+                part = _image_part(block)
+                if part:
+                    images.append(part)
         messages.extend(tool_results)
+        if tool_images:
+            messages.append({"role": "user", "content": [
+                {"type": "text",
+                 "text": "(image returned by tool)"}] + tool_images})
         if role == "assistant":
             entry = {"role": "assistant", "content": "".join(text_parts) or None}
             if tool_calls:
