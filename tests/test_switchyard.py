@@ -57,12 +57,27 @@ class FakeUpstream(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             self.wfile.flush()
             self.connection.close()
-        elif model == "m-stream-ok":
+        elif model == "m-stream-strict" and "stream_options" in req:
+            body = b'{"error":{"message":"unknown field stream_options"}}'
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif model in ("m-stream-ok", "m-stream-strict", "m-stream-usage"):
+            if model == "m-stream-usage":
+                assert req.get("stream_options") == {"include_usage": True}
+            usage_chunk = (
+                b'data: {"choices":[],"usage":{"prompt_tokens":100,'
+                b'"completion_tokens":7,"total_tokens":107,'
+                b'"prompt_tokens_details":{"cached_tokens":40}}}\n\n'
+            ) if model == "m-stream-usage" else b""
             payload = (
                 b'data: {"choices":[{"delta":{"content":"hello"},'
                 b'"finish_reason":null}]}\n\n'
                 b'data: {"choices":[{"delta":{},'
                 b'"finish_reason":"stop"}]}\n\n'
+                + usage_chunk +
                 b"data: [DONE]\n\n")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -289,6 +304,42 @@ class SwitchyardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"message_stop", body)
         self.assertNotIn(b"event: error", body)
+
+    # Streamed usage fidelity (day 2/30)
+    def _stream_body(self, model):
+        self.mod.FALLBACK_CHAIN = [f"openrouter/{model}"]
+        status, _, body = self.request(
+            "POST", "/v1/messages",
+            body={"model": "auto", "stream": True,
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        return body
+
+    def test_stream_usage_reported_in_message_delta(self):
+        body = self._stream_body("m-stream-usage")
+        delta = [json.loads(line[6:]) for line in
+                 body.decode().splitlines()
+                 if line.startswith("data: ")
+                 and '"message_delta"' in line][0]
+        # OpenAI prompt_tokens (100) includes 40 cached; Anthropic
+        # input_tokens excludes cache reads.
+        self.assertEqual(delta["usage"], {
+            "output_tokens": 7, "input_tokens": 60,
+            "cache_read_input_tokens": 40})
+
+    def test_stream_options_rejection_retries_without_it(self):
+        body = self._stream_body("m-stream-strict")
+        self.assertIn(b"message_stop", body)
+        self.assertNotIn(b"event: error", body)
+
+    def test_stream_options_only_when_streaming(self):
+        req = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertNotIn("stream_options",
+                         self.mod.anthropic_to_openai(req))
+        streamed = self.mod.anthropic_to_openai(dict(req, stream=True))
+        self.assertEqual(streamed["stream_options"],
+                         {"include_usage": True})
 
     # P1-6 error mapping / redaction
     def test_upstream_401_maps_502_no_leak(self):
