@@ -420,8 +420,22 @@ def call_with_fallback(requested_model, payload, validate_json=False):
                 model_id, 504, "request deadline exceeded"))
             break
         try:
-            resp = call_upstream(model_id, payload,
-                                 timeout=min(UPSTREAM_TIMEOUT, remaining))
+            try:
+                resp = call_upstream(model_id, payload,
+                                     timeout=min(UPSTREAM_TIMEOUT, remaining))
+            except UpstreamFailure as exc:
+                if exc.status != 400 or "stream_options" not in payload:
+                    raise
+                # Some OpenAI-compatible providers reject unknown
+                # fields; usage reporting must never break a stream
+                # that would otherwise work, so retry this provider
+                # once without stream_options before falling back.
+                retry_payload = {k: v for k, v in payload.items()
+                                 if k != "stream_options"}
+                resp = call_upstream(
+                    model_id, retry_payload,
+                    timeout=min(UPSTREAM_TIMEOUT,
+                                max(0.0, deadline - time.monotonic())))
             if validate_json:
                 with resp:
                     raw = resp.read()
@@ -575,6 +589,13 @@ def anthropic_to_openai(req):
                 messages.append({"role": "user", "content": "".join(text_parts)})
 
     payload = {"messages": messages, "stream": bool(req.get("stream"))}
+    if payload["stream"]:
+        # OpenAI-compatible upstreams only send token usage on a stream
+        # when asked: one final chunk with empty choices. Without this
+        # the Anthropic message_delta below can only guess. Providers
+        # that reject the field get one retry without it (see
+        # call_with_fallback).
+        payload["stream_options"] = {"include_usage": True}
     if req.get("max_tokens"):
         payload["max_tokens"] = req["max_tokens"]
     for field in ("temperature", "top_p"):
@@ -1380,6 +1401,8 @@ class Handler(BaseHTTPRequestHandler):
         stream_error = False
         output_chars = 0
         usage_tokens = None
+        prompt_tokens = None
+        cached_tokens = None
 
         def close_block():
             nonlocal open_block
@@ -1404,7 +1427,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(chunk, dict):
                     continue
                 if isinstance(chunk.get("usage"), dict):
-                    usage_tokens = chunk["usage"].get("completion_tokens")
+                    usage = chunk["usage"]
+                    for field in ("completion_tokens", "prompt_tokens"):
+                        value = usage.get(field)
+                        if isinstance(value, int) and not isinstance(value, bool) \
+                                and value >= 0:
+                            if field == "completion_tokens":
+                                usage_tokens = value
+                            else:
+                                prompt_tokens = value
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, dict):
+                        value = details.get("cached_tokens")
+                        if isinstance(value, int) \
+                                and not isinstance(value, bool) and value >= 0:
+                            cached_tokens = value
                 choices = chunk.get("choices")
                 choice = choices[0] if isinstance(choices, list) and choices \
                     and isinstance(choices[0], dict) else {}
@@ -1461,11 +1498,21 @@ class Handler(BaseHTTPRequestHandler):
                 "type": "api_error",
                 "message": "upstream stream ended prematurely"}})
         else:
+            # Anthropic usage is cumulative and message_delta is where
+            # clients read final counts. OpenAI prompt_tokens includes
+            # cached tokens; Anthropic input_tokens excludes them, so
+            # split cached reads out instead of double-counting.
+            final_usage = {"output_tokens": usage_tokens
+                           or max(1, output_chars // 4)}
+            if prompt_tokens is not None:
+                cached = min(cached_tokens or 0, prompt_tokens)
+                final_usage["input_tokens"] = prompt_tokens - cached
+                if cached_tokens is not None:
+                    final_usage["cache_read_input_tokens"] = cached
             send("message_delta", {"type": "message_delta",
                  "delta": {"stop_reason": _STOP_REASONS.get(finish_reason, "end_turn"),
                            "stop_sequence": None},
-                 "usage": {"output_tokens": usage_tokens
-                           or max(1, output_chars // 4)}})
+                 "usage": final_usage})
             send("message_stop", {"type": "message_stop"})
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
