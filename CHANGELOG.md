@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-23 — Streamed usage fidelity (day 2/30)
+
+- Streamed Anthropic responses now report real token usage instead of
+  `input_tokens: 0` and a character-count guess. Switchyard asks
+  OpenAI-compatible upstreams for the final usage chunk
+  (`stream_options.include_usage`) and reports cumulative
+  `input_tokens` / `output_tokens` in `message_delta`, splitting
+  cached prompt tokens into `cache_read_input_tokens` (OpenAI counts
+  them inside `prompt_tokens`; Anthropic excludes them from
+  `input_tokens`).
+- A provider that rejects `stream_options` with HTTP 400 is retried
+  once without it, so usage reporting can never break a stream that
+  would otherwise work; the estimate fallback remains for providers
+  that send no usage.
+- 3 new tests (36 total). No config changes.
+
 ## 2026-12-22 — Tool-result fidelity (day 1/30)
 
 - Anthropic `tool_result` blocks with `is_error: true` now reach
