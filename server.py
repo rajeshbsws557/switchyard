@@ -625,6 +625,24 @@ _STOP_REASONS = {"stop": "end_turn", "length": "max_tokens",
                  "tool_calls": "tool_use", "content_filter": "end_turn"}
 
 
+def merge_tool_name(current, fragment):
+    """Merge one streamed function.name delta into the name so far.
+
+    OpenAI sends the full name in the first delta, but some
+    OpenAI-compatible providers split it across chunks ("get_" then
+    "weather"), re-send the full name, or send it cumulatively
+    ("get_" then "get_weather"). Anthropic fixes the name in
+    content_block_start with no delta to correct it, so all three
+    shapes must collapse to one complete name before that event."""
+    if not fragment:
+        return current
+    if not current or fragment.startswith(current):
+        return fragment
+    if current.startswith(fragment):
+        return current
+    return current + fragment
+
+
 def openai_to_anthropic(resp_json, model_id):
     if not isinstance(resp_json, dict):
         resp_json = {}
@@ -1396,6 +1414,11 @@ class Handler(BaseHTTPRequestHandler):
         block_index = -1
         open_block = None          # "text" or tool-call key
         tool_blocks = {}           # upstream tool index -> block index
+        # Tool calls whose content_block_start is held back until the
+        # name is complete (see merge_tool_name): emitting the first
+        # name fragment would hand the client a tool that does not
+        # exist, with no way to correct it later in the stream.
+        pending_tools = {}         # upstream index -> {id, name, args}
         finish_reason = None
         saw_done = False
         stream_error = False
@@ -1410,6 +1433,34 @@ class Handler(BaseHTTPRequestHandler):
                 send("content_block_stop",
                      {"type": "content_block_stop", "index": block_index})
                 open_block = None
+
+        def flush_tool(idx):
+            """Emit a held-back tool_use block start plus any arguments
+            buffered while its name was still arriving."""
+            nonlocal block_index, open_block, output_chars
+            pending = pending_tools.pop(idx, None)
+            if pending is None:
+                return
+            close_block()
+            block_index += 1
+            tool_blocks[idx] = block_index
+            open_block = f"tool:{idx}"
+            send("content_block_start", {"type": "content_block_start",
+                 "index": block_index,
+                 "content_block": {"type": "tool_use",
+                                   "id": pending["id"]
+                                   or f"toolu_{uuid.uuid4().hex[:12]}",
+                                   "name": pending["name"], "input": {}}})
+            if pending["args"]:
+                output_chars += len(pending["args"])
+                send("content_block_delta", {"type": "content_block_delta",
+                     "index": block_index,
+                     "delta": {"type": "input_json_delta",
+                               "partial_json": pending["args"]}})
+
+        def flush_pending_tools():
+            for idx in list(pending_tools):
+                flush_tool(idx)
 
         try:
             for raw_line in resp:
@@ -1451,6 +1502,7 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(choice.get("delta"), dict) else {}
                 content = delta.get("content")
                 if isinstance(content, str) and content:
+                    flush_pending_tools()
                     if open_block != "text":
                         close_block()
                         block_index += 1
@@ -1462,33 +1514,58 @@ class Handler(BaseHTTPRequestHandler):
                     send("content_block_delta", {"type": "content_block_delta",
                          "index": block_index,
                          "delta": {"type": "text_delta", "text": content}})
-                for call in delta.get("tool_calls") or []:
+                calls = delta.get("tool_calls")
+                for pos, call in enumerate(calls if isinstance(calls, list)
+                                           else []):
                     if not isinstance(call, dict):
                         continue
-                    idx = call.get("index", 0)
+                    idx = call.get("index", pos)
+                    if not isinstance(idx, int) or isinstance(idx, bool):
+                        idx = pos
                     fn = call.get("function") \
                         if isinstance(call.get("function"), dict) else {}
-                    if idx not in tool_blocks:
-                        close_block()
-                        block_index += 1
-                        tool_blocks[idx] = block_index
-                        open_block = f"tool:{idx}"
-                        send("content_block_start", {"type": "content_block_start",
-                             "index": block_index,
-                             "content_block": {"type": "tool_use",
-                                               "id": call.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
-                                               "name": fn.get("name", ""), "input": {}}})
                     arguments = fn.get("arguments")
-                    if isinstance(arguments, str) and arguments:
-                        output_chars += len(arguments)
-                        send("content_block_delta", {"type": "content_block_delta",
-                             "index": tool_blocks[idx],
-                             "delta": {"type": "input_json_delta",
-                                       "partial_json": arguments}})
+                    if not isinstance(arguments, str):
+                        arguments = ""
+                    if idx in tool_blocks:
+                        # Block already started; a late name fragment
+                        # cannot be applied, so only arguments count.
+                        if arguments:
+                            output_chars += len(arguments)
+                            send("content_block_delta",
+                                 {"type": "content_block_delta",
+                                  "index": tool_blocks[idx],
+                                  "delta": {"type": "input_json_delta",
+                                            "partial_json": arguments}})
+                        continue
+                    pending = pending_tools.setdefault(
+                        idx, {"id": None, "name": "", "args": ""})
+                    if isinstance(call.get("id"), str) and call["id"] \
+                            and not pending["id"]:
+                        pending["id"] = call["id"]
+                    name = fn.get("name")
+                    if isinstance(name, str) and name:
+                        # Tool names are short; cap accumulation so a
+                        # misbehaving upstream cannot grow it forever.
+                        pending["name"] = merge_tool_name(
+                            pending["name"], name)[:256]
+                    if arguments:
+                        pending["args"] += arguments
+                    # Arguments starting means the name phase is over
+                    # for well-behaved providers. Hold only while the
+                    # name is still empty (arguments before name) or
+                    # the buffered arguments are implausibly large.
+                    if pending["args"] and (pending["name"]
+                                            or len(pending["args"]) > 1048576):
+                        flush_tool(idx)
         except (http.client.HTTPException, ssl.SSLError, OSError,
                 TimeoutError):
             stream_error = True
 
+        # A tool call with a name but no arguments (or a stream that
+        # died mid-name) still gets its block before the terminal
+        # message_delta / error event.
+        flush_pending_tools()
         close_block()
         if stream_error or not (saw_done or finish_reason):
             # Never report a truncated stream as a successful completion:
