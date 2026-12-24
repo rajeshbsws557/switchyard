@@ -64,6 +64,37 @@ class FakeUpstream(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif model in ("m-tool-frag", "m-tool-noargs"):
+            def chunk(call=None, finish=None):
+                delta = {"tool_calls": [call]} if call else {}
+                return ("data: " + json.dumps({"choices": [
+                    {"delta": delta, "finish_reason": finish}]})
+                    + "\n\n").encode()
+            if model == "m-tool-frag":
+                # Name split across chunks, id only on the first,
+                # arguments after the name completes.
+                payload = (
+                    chunk({"index": 0, "id": "call_1", "function": {
+                        "name": "get_", "arguments": ""}})
+                    + chunk({"index": 0, "function": {
+                        "name": "weather", "arguments": ""}})
+                    + chunk({"index": 0, "function": {
+                        "arguments": '{"city":'}})
+                    + chunk({"index": 0, "function": {
+                        "arguments": '"Dhaka"}'}})
+                    + chunk(finish="tool_calls")
+                    + b"data: [DONE]\n\n")
+            else:  # name only, no arguments ever
+                payload = (
+                    chunk({"index": 0, "id": "call_2", "function": {
+                        "name": "ping_tool", "arguments": ""}})
+                    + chunk(finish="tool_calls")
+                    + b"data: [DONE]\n\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
         elif model in ("m-stream-ok", "m-stream-strict", "m-stream-usage"):
             if model == "m-stream-usage":
                 assert req.get("stream_options") == {"include_usage": True}
@@ -340,6 +371,42 @@ class SwitchyardTest(unittest.TestCase):
         streamed = self.mod.anthropic_to_openai(dict(req, stream=True))
         self.assertEqual(streamed["stream_options"],
                          {"include_usage": True})
+
+    # Tool-name fragmentation (day 3/30)
+    def _stream_events(self, model):
+        body = self._stream_body(model)
+        return [json.loads(line[6:]) for line in body.decode().splitlines()
+                if line.startswith("data: ")]
+
+    def test_fragmented_tool_name_assembled_before_block_start(self):
+        events = self._stream_events("m-tool-frag")
+        starts = [e for e in events if e["type"] == "content_block_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["content_block"]["name"], "get_weather")
+        self.assertEqual(starts[0]["content_block"]["id"], "call_1")
+        partial = "".join(
+            e["delta"]["partial_json"] for e in events
+            if e["type"] == "content_block_delta")
+        self.assertEqual(json.loads(partial), {"city": "Dhaka"})
+        delta = [e for e in events if e["type"] == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
+
+    def test_merge_tool_name_shapes(self):
+        merge = self.mod.merge_tool_name
+        self.assertEqual(merge("", "get_weather"), "get_weather")
+        self.assertEqual(merge("get_", "weather"), "get_weather")
+        self.assertEqual(merge("get_weather", "get_weather"), "get_weather")
+        self.assertEqual(merge("get_", "get_weather"), "get_weather")
+        self.assertEqual(merge("get_weather", "get_"), "get_weather")
+        self.assertEqual(merge("get_weather", ""), "get_weather")
+        self.assertEqual(merge("get_weather", None), "get_weather")
+
+    def test_tool_name_without_arguments_still_emitted(self):
+        events = self._stream_events("m-tool-noargs")
+        starts = [e for e in events if e["type"] == "content_block_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["content_block"]["name"], "ping_tool")
+        self.assertIn("message_stop", [e["type"] for e in events])
 
     # P1-6 error mapping / redaction
     def test_upstream_401_maps_502_no_leak(self):
