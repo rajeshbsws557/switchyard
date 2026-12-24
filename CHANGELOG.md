@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-24 — Fragmented tool-name assembly (day 3/30)
+
+- Some OpenAI-compatible providers split a streamed tool call's
+  `function.name` across chunks (`get_` then `weather`), re-send it,
+  or send it cumulatively. Switchyard emitted the first fragment as
+  the Anthropic `tool_use` name, handing the client a tool that does
+  not exist — and Anthropic's stream has no name delta to correct it.
+  The `tool_use` block start is now held until the name is complete
+  (arguments starting, following text, or stream end flushes it),
+  with fragments, re-sends, and cumulative forms merged into one
+  name. Arguments or a tool ID arriving before the name completes
+  are buffered, not dropped; a name-only call with no arguments is
+  still emitted. A non-integer upstream tool `index` no longer
+  risks crashing the stream translation.
+- 3 new tests (39 total). No config or API changes.
+
 ## 2026-12-23 — Streamed usage fidelity (day 2/30)
 
 - Streamed Anthropic responses now report real token usage instead of
