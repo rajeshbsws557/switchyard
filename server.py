@@ -30,6 +30,7 @@ import http.client
 import json
 import os
 import platform
+import queue
 import re
 import secrets
 import socket
@@ -85,6 +86,13 @@ COOLDOWN_SECONDS = _env_int("COOLDOWN_SECONDS", 300, 0, 900)
 # Total budget across the whole fallback chain for one request, so
 # N providers x UPSTREAM_TIMEOUT can never pin a thread for minutes.
 REQUEST_DEADLINE_SECONDS = _env_int("REQUEST_DEADLINE_SECONDS", 120, 5, 1800)
+# Send an SSE keepalive (Anthropic "ping" event / OpenAI comment line)
+# after this many seconds without anything sent to the client, so a
+# slow reasoning model does not look like a dead connection. The
+# deadline is measured from the last byte sent to the client, not the
+# last upstream chunk: upstream deltas Switchyard does not forward
+# (e.g. reasoning_content) must not suppress the keepalive. 0 disables.
+STREAM_KEEPALIVE_SECONDS = _env_int("STREAM_KEEPALIVE_SECONDS", 15, 0, 300)
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_CONCURRENT_HANDLERS = 32
 MAX_COOLDOWN_SECONDS = 900
@@ -958,6 +966,67 @@ class BodyTooLarge(Exception):
     pass
 
 
+_STREAM_EOF = object()
+
+
+class _KeepaliveReader:
+    """Read an upstream stream in a daemon thread so the handler can
+    send SSE keepalives while the upstream is silent.
+
+    A blocking readline()/read() on the handler thread cannot do
+    both, and shrinking the upstream socket timeout instead would
+    raise mid-line inside http.client's buffered/chunked reader,
+    where resuming is not safe. The queue is bounded, so a slow
+    client still back-pressures the upstream instead of buffering
+    the whole response in memory. Reader exceptions are re-raised
+    on the handler thread by get(); EOF raises StopIteration.
+    close() stops the reader at the next queue put; a reader blocked
+    inside read_next() itself ends when the caller closes the
+    upstream response (or its socket times out)."""
+
+    def __init__(self, read_next):
+        self._queue = queue.Queue(maxsize=64)
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(read_next,), daemon=True,
+            name="switchyard-stream-reader")
+        self._thread.start()
+
+    def _put(self, item):
+        while not self._stopped.is_set():
+            try:
+                self._queue.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self, read_next):
+        try:
+            while not self._stopped.is_set():
+                item = read_next()
+                if not item:  # b"" from readline()/read() means EOF
+                    self._put(_STREAM_EOF)
+                    return
+                if not self._put(item):
+                    return
+        except BaseException as exc:  # re-raised by get() on handler
+            self._put(exc)
+
+    def get(self, timeout):
+        """Next item; raises queue.Empty on timeout, StopIteration
+        at EOF, or the reader's exception."""
+        item = self._queue.get(timeout=timeout)
+        if item is _STREAM_EOF:
+            raise StopIteration
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self):
+        self._stopped.set()
+
+
 _handler_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLERS)
 
 _SECURITY_HEADERS = (
@@ -1039,7 +1108,8 @@ class Handler(BaseHTTPRequestHandler):
                     421, "Misdirected request: use http://127.0.0.1 "
                          "or http://localhost.")
             fn()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
             self.close_connection = True
         except (TimeoutError, socket.timeout):
             self.close_connection = True
@@ -1348,24 +1418,63 @@ class Handler(BaseHTTPRequestHandler):
         except UpstreamFailure as exc:
             return self._failure_response(exc)
         with resp:
+            content_type = resp.headers.get("Content-Type",
+                                            "application/json")
             self.send_response(resp.status)
-            self.send_header("Content-Type",
-                             resp.headers.get("Content-Type", "application/json"))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             saw_done = False
             stream_error = False
+            client_gone = False
+            # SSE comment keepalives are only safe on an event stream;
+            # never inject them into a non-SSE body.
+            keepalive = STREAM_KEEPALIVE_SECONDS \
+                if "text/event-stream" in content_type else 0
+            last_sent = time.monotonic()
+
+            def write(data):
+                nonlocal last_sent
+                self._write_chunk(data)
+                last_sent = time.monotonic()
+
+            reader = _KeepaliveReader(lambda: resp.read(8192))
             try:
                 while True:
-                    chunk = resp.read(8192)
-                    if not chunk:
+                    timeout = None
+                    if keepalive:
+                        timeout = max(
+                            0.0, keepalive - (time.monotonic() - last_sent))
+                    try:
+                        chunk = reader.get(timeout)
+                    except queue.Empty:
+                        # Colon-prefixed SSE comment: parsers ignore
+                        # it, but the bytes reset idle timers.
+                        write(b": keepalive\n\n")
+                        continue
+                    except StopIteration:
+                        break
+                    except (BrokenPipeError, ConnectionResetError,
+                            ConnectionAbortedError):
+                        stream_error = True
                         break
                     if b"[DONE]" in chunk:
                         saw_done = True
-                    self._write_chunk(chunk)
+                    write(chunk)
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
+                # Client hung up; not an upstream failure, and there
+                # is nobody left to send a terminal chunk to.
+                client_gone = True
             except (http.client.HTTPException, ssl.SSLError, OSError,
                     TimeoutError):
                 stream_error = True
+            finally:
+                reader.close()
+            if client_gone:
+                return
             if stream_error or not saw_done:
                 error = {"error": {"message": "upstream stream ended "
                                               "prematurely",
@@ -1397,12 +1506,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
+        last_sent = time.monotonic()
+
         def send(event, data):
+            nonlocal last_sent
             chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
             self._write_chunk(chunk)
+            last_sent = time.monotonic()
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         send("message_start", {"type": "message_start", "message": {
@@ -1462,8 +1576,29 @@ class Handler(BaseHTTPRequestHandler):
             for idx in list(pending_tools):
                 flush_tool(idx)
 
+        keepalive = STREAM_KEEPALIVE_SECONDS
+        client_gone = False
+        reader = _KeepaliveReader(resp.readline)
         try:
-            for raw_line in resp:
+            while True:
+                timeout = None
+                if keepalive:
+                    timeout = max(
+                        0.0, keepalive - (time.monotonic() - last_sent))
+                try:
+                    raw_line = reader.get(timeout)
+                except queue.Empty:
+                    # Anthropic ping: legal between any events, and
+                    # the only sign of life during a long silent
+                    # reasoning phase upstream.
+                    send("ping", {"type": "ping"})
+                    continue
+                except StopIteration:
+                    break
+                except (BrokenPipeError, ConnectionResetError,
+                        ConnectionAbortedError):
+                    stream_error = True
+                    break
                 line = raw_line.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -1558,9 +1693,19 @@ class Handler(BaseHTTPRequestHandler):
                     if pending["args"] and (pending["name"]
                                             or len(pending["args"]) > 1048576):
                         flush_tool(idx)
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError):
+            # Client hung up (often first seen on a keepalive ping);
+            # not an upstream failure, so no cooldown, and there is
+            # nobody left to send terminal events to.
+            client_gone = True
         except (http.client.HTTPException, ssl.SSLError, OSError,
                 TimeoutError):
             stream_error = True
+        finally:
+            reader.close()
+        if client_gone:
+            return
 
         # A tool call with a name but no arguments (or a stream that
         # died mid-name) still gets its block before the terminal
