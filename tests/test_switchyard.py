@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import json
 import os
+import queue
 import shutil
 import tempfile
 import threading
@@ -115,6 +116,34 @@ class FakeUpstream(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif model in ("m-stream-slow", "m-stream-reasoning"):
+            def sse(delta, finish=None):
+                return ("data: " + json.dumps({"choices": [
+                    {"delta": delta, "finish_reason": finish}]})
+                    + "\n\n").encode()
+            if model == "m-stream-slow":
+                parts = [(sse({"content": "hel"}), 0.5),
+                         (sse({"content": "lo"})
+                          + sse({}, finish="stop")
+                          + b"data: [DONE]\n\n", 0)]
+            else:
+                # reasoning_content is not forwarded to the client;
+                # upstream stays busy while the client sees silence.
+                parts = [(sse({"reasoning_content": "thinking"}), 0.1)
+                         for _ in range(5)]
+                parts.append((sse({"content": "done"})
+                              + sse({}, finish="stop")
+                              + b"data: [DONE]\n\n", 0))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length",
+                             str(sum(len(part) for part, _ in parts)))
+            self.end_headers()
+            for part, delay in parts:
+                self.wfile.write(part)
+                self.wfile.flush()
+                if delay:
+                    time.sleep(delay)
         else:  # m-good / m-usage-null / anything else
             usage = None if model == "m-usage-null" else {
                 "prompt_tokens": 11, "completion_tokens": 3}
@@ -172,6 +201,7 @@ class SwitchyardTest(unittest.TestCase):
         self.mod._failures.clear()
         self.mod.FALLBACK_CHAIN = ["openrouter/m-good", "groq/m-good"]
         self.mod.restart_server = lambda: None
+        self.mod.STREAM_KEEPALIVE_SECONDS = 15
 
     def request(self, method, path, body=None, headers=None, raw=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -407,6 +437,67 @@ class SwitchyardTest(unittest.TestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["content_block"]["name"], "ping_tool")
         self.assertIn("message_stop", [e["type"] for e in events])
+
+    # Stream keepalive pings (day 4/30)
+    def test_slow_stream_gets_anthropic_pings(self):
+        self.mod.STREAM_KEEPALIVE_SECONDS = 0.15
+        body = self._stream_body("m-stream-slow")
+        # One initial ping plus keepalives during the 0.5s silence.
+        self.assertGreaterEqual(body.count(b"event: ping"), 3)
+        self.assertIn(b"message_stop", body)
+        self.assertNotIn(b"event: error", body)
+
+    def test_unforwarded_reasoning_deltas_do_not_suppress_pings(self):
+        # Deadline runs from last byte sent to the client, so busy
+        # upstream reasoning deltas (never forwarded) still ping.
+        self.mod.STREAM_KEEPALIVE_SECONDS = 0.15
+        body = self._stream_body("m-stream-reasoning")
+        self.assertGreaterEqual(body.count(b"event: ping"), 3)
+        self.assertIn(b"message_stop", body)
+
+    def test_slow_openai_stream_gets_comment_keepalive(self):
+        self.mod.STREAM_KEEPALIVE_SECONDS = 0.15
+        self.mod.FALLBACK_CHAIN = ["openrouter/m-stream-slow"]
+        status, headers, body = self.request(
+            "POST", "/v1/chat/completions",
+            body={"model": "auto", "stream": True,
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(body.count(b": keepalive"), 2)
+        self.assertIn(b"[DONE]", body)
+        self.assertNotIn(b"ended prematurely", body)
+        self.assertEqual(headers.get("X-Accel-Buffering"), "no")
+
+    def test_keepalive_disabled_sends_no_extra_pings(self):
+        self.mod.STREAM_KEEPALIVE_SECONDS = 0
+        body = self._stream_body("m-stream-slow")
+        self.assertEqual(body.count(b"event: ping"), 1)  # initial only
+        self.assertIn(b"message_stop", body)
+
+    def test_keepalive_reader_eof_timeout_and_error(self):
+        items = iter([b"a\n", b"b\n"])
+        reader = self.mod._KeepaliveReader(lambda: next(items, b""))
+        self.assertEqual(reader.get(1), b"a\n")
+        self.assertEqual(reader.get(1), b"b\n")
+        with self.assertRaises(StopIteration):
+            reader.get(1)
+        reader.close()
+
+        def boom():
+            raise ConnectionResetError("upstream reset")
+        reader = self.mod._KeepaliveReader(boom)
+        with self.assertRaises(ConnectionResetError):
+            reader.get(1)
+        reader.close()
+
+        gate = threading.Event()
+        reader = self.mod._KeepaliveReader(
+            lambda: gate.wait(2) or b"late\n")
+        with self.assertRaises(queue.Empty):
+            reader.get(0.05)
+        reader.close()
+        gate.set()
 
     # P1-6 error mapping / redaction
     def test_upstream_401_maps_502_no_leak(self):
