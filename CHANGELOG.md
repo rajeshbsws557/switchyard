@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-25 — Stream keepalive pings (day 4/30)
+
+- A slow upstream (e.g. a reasoning model thinking for a minute)
+  sent nothing to the client after the initial Anthropic `ping`, so
+  the stream looked like a dead connection and could be given up on
+  and retried. Switchyard now sends an Anthropic `ping` event — or
+  an SSE comment line on the OpenAI endpoint, which parsers ignore —
+  after `STREAM_KEEPALIVE_SECONDS` (default 15, `0` disables) with
+  nothing sent to the client. The deadline runs from the last byte
+  sent to the client, not the last upstream chunk, so upstream
+  deltas that are not forwarded (such as `reasoning_content`) do
+  not suppress the keepalive. Upstream reading moved to a bounded-
+  queue reader thread, so a slow client still back-pressures the
+  upstream instead of buffering the response in memory.
+- A client hangup (often first seen on a keepalive write) is no
+  longer counted as an upstream failure or put on cooldown; an
+  upstream connection reset still is. Stream responses now also
+  send `Cache-Control: no-cache` / `X-Accel-Buffering: no` so
+  intermediaries do not buffer them.
+- 5 new tests (44 total). New optional config:
+  `STREAM_KEEPALIVE_SECONDS`.
+
 ## 2026-12-24 — Fragmented tool-name assembly (day 3/30)
 
 - Some OpenAI-compatible providers split a streamed tool call's
