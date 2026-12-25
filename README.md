@@ -127,6 +127,7 @@ chain; Ollama needs no key.
 | `COOLDOWN_SECONDS` | `300` | Default cooldown after a 429 (a provider `Retry-After` overrides it, capped at 900s). Auth/not-found/5xx failures also cool down with backoff. |
 | `UPSTREAM_TIMEOUT_SECONDS` | `180` | How long to wait for one provider before giving up. |
 | `REQUEST_DEADLINE_SECONDS` | `120` | Total budget across the whole fallback chain for one request. |
+| `STREAM_KEEPALIVE_SECONDS` | `15` | Send an SSE keepalive (Anthropic `ping` / OpenAI comment) after this many seconds with nothing sent to the client, so slow reasoning models do not look like a dead connection. `0` disables. |
 | `GATEWAY_API_KEY` | auto-generated | Optional fixed gateway key (min 32 chars); leave unset to use `.gateway_key`. |
 | `OPENROUTER_API_KEY` / `REQUESTY_API_KEY` / `KILO_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `CEREBRAS_API_KEY` / `OPENAI_API_KEY` | — | One key per provider you use. Kilo works without a key; a key raises its limits. |
 | `<PROVIDER>_BASE_URL` | provider default | Advanced override, e.g. `OLLAMA_BASE_URL=http://127.0.0.1:11434/v1`. |
