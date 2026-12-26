@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-26 — Thinking / reasoning round-trip (day 5/30)
+
+- Upstream reasoning was silently dropped in both directions.
+  Reasoning models on OpenAI-compatible APIs return their chain of
+  thought beside the answer (`reasoning_content` on DeepSeek-style
+  providers, `reasoning` on others); Switchyard now surfaces it to
+  Anthropic-format clients as a `thinking` block — streamed as
+  `thinking_delta`s ending with a `signature_delta`, or as the first
+  content block in a non-streaming reply. The signature is empty:
+  upstream reasoning has no Anthropic signature, so that history must
+  not be replayed to the real Anthropic API.
+- Assistant `thinking` blocks in the next request are sent back
+  upstream as `reasoning_content`. This is not cosmetic:
+  thinking-mode providers reject tool-carrying requests with HTTP 400
+  unless every earlier assistant turn's reasoning is passed back in
+  full, so a Claude Code tool loop against such a provider failed on
+  its second request. `redacted_thinking` blocks are dropped (opaque
+  Anthropic data, no upstream equivalent), and the Anthropic
+  `thinking` request parameter itself is still not forwarded —
+  reasoning models use their own defaults.
+- 3 new tests (47 total). No config changes.
+
 ## 2026-12-25 — Stream keepalive pings (day 4/30)
 
 - A slow upstream (e.g. a reasoning model thinking for a minute)
