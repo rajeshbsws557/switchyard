@@ -116,7 +116,8 @@ class FakeUpstream(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
-        elif model in ("m-stream-slow", "m-stream-reasoning"):
+        elif model in ("m-stream-slow", "m-stream-reasoning",
+                       "m-stream-unforwarded"):
             def sse(delta, finish=None):
                 return ("data: " + json.dumps({"choices": [
                     {"delta": delta, "finish_reason": finish}]})
@@ -126,11 +127,17 @@ class FakeUpstream(BaseHTTPRequestHandler):
                          (sse({"content": "lo"})
                           + sse({}, finish="stop")
                           + b"data: [DONE]\n\n", 0)]
-            else:
-                # reasoning_content is not forwarded to the client;
+            elif model == "m-stream-unforwarded":
+                # Role-only deltas are not forwarded to the client;
                 # upstream stays busy while the client sees silence.
-                parts = [(sse({"reasoning_content": "thinking"}), 0.1)
+                parts = [(sse({"role": "assistant"}), 0.1)
                          for _ in range(5)]
+                parts.append((sse({"content": "done"})
+                              + sse({}, finish="stop")
+                              + b"data: [DONE]\n\n", 0))
+            else:
+                parts = [(sse({"reasoning_content": "thinking "}), 0.01)
+                         for _ in range(3)]
                 parts.append((sse({"content": "done"})
                               + sse({}, finish="stop")
                               + b"data: [DONE]\n\n", 0))
@@ -447,11 +454,11 @@ class SwitchyardTest(unittest.TestCase):
         self.assertIn(b"message_stop", body)
         self.assertNotIn(b"event: error", body)
 
-    def test_unforwarded_reasoning_deltas_do_not_suppress_pings(self):
+    def test_unforwarded_deltas_do_not_suppress_pings(self):
         # Deadline runs from last byte sent to the client, so busy
-        # upstream reasoning deltas (never forwarded) still ping.
+        # upstream role-only deltas (never forwarded) still ping.
         self.mod.STREAM_KEEPALIVE_SECONDS = 0.15
-        body = self._stream_body("m-stream-reasoning")
+        body = self._stream_body("m-stream-unforwarded")
         self.assertGreaterEqual(body.count(b"event: ping"), 3)
         self.assertIn(b"message_stop", body)
 
@@ -669,6 +676,60 @@ class SwitchyardTest(unittest.TestCase):
                 if p["type"] == "image_url"]
         self.assertEqual(urls, ["https://example.com/a.png",
                                 "data:image/png;base64,aGVsbG8="])
+
+    # Thinking fidelity: reasoning_content <-> thinking blocks
+    def test_thinking_blocks_round_trip_as_reasoning_content(self):
+        payload = self.mod.anthropic_to_openai({"messages": [
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "step one ",
+                 "signature": ""},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "thinking", "thinking": "step two",
+                 "signature": ""},
+                {"type": "tool_use", "id": "t1", "name": "get_weather",
+                 "input": {"city": "Dhaka"}}]},
+            {"role": "user", "content": [
+                {"type": "thinking", "thinking": "not assistant",
+                 "signature": ""},
+                {"type": "text", "text": "go"}]},
+        ]})
+        assistant = payload["messages"][0]
+        self.assertEqual(assistant["reasoning_content"],
+                         "step one step two")
+        self.assertEqual(assistant["tool_calls"][0]["id"], "t1")
+        self.assertNotIn("reasoning_content", payload["messages"][1])
+        self.assertNotIn("opaque", json.dumps(payload))
+
+    def test_reasoning_becomes_thinking_block_non_streaming(self):
+        resp = self.mod.openai_to_anthropic({"choices": [{
+            "message": {"reasoning_content": "because reasons",
+                        "content": "answer"},
+            "finish_reason": "stop"}]}, "deepseek/m")
+        self.assertEqual(resp["content"][0],
+                         {"type": "thinking",
+                          "thinking": "because reasons", "signature": ""})
+        self.assertEqual(resp["content"][1],
+                         {"type": "text", "text": "answer"})
+        # OpenRouter-style field name, and reasoning-only reply.
+        resp = self.mod.openai_to_anthropic({"choices": [{
+            "message": {"reasoning": "only thinking", "content": None},
+            "finish_reason": "stop"}]}, "openrouter/m")
+        self.assertEqual([b["type"] for b in resp["content"]],
+                         ["thinking"])
+
+    def test_streamed_reasoning_becomes_thinking_block(self):
+        body = self._stream_body("m-stream-reasoning").decode()
+        self.assertIn('"type": "thinking"', body)
+        self.assertEqual(body.count('"type": "thinking_delta"'), 3)
+        self.assertIn('"thinking": "thinking "', body)
+        self.assertIn('"type": "signature_delta"', body)
+        # Thinking block opens and closes before the text block.
+        self.assertLess(body.index('"type": "thinking"'),
+                        body.index('"type": "signature_delta"'))
+        self.assertLess(body.index('"type": "signature_delta"'),
+                        body.index('"text": "done"'))
+        self.assertIn("message_stop", body)
+        self.assertNotIn("event: error", body)
 
     def _bad_port(self):
         os.environ["PORT"] = "-1"
