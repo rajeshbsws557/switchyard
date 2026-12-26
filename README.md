@@ -62,9 +62,15 @@ flowchart LR
 - OpenAI format: `POST /v1/chat/completions` (Cline, Cursor, etc.)
 - Streaming and tool calling are translated between the two formats.
   Translation is practical, not lossless: for example Anthropic prompt
-  caching (`cache_control`) and thinking blocks are not forwarded to
-  OpenAI-compatible providers, and streamed token counts are estimates
-  when the provider does not report usage.
+  caching (`cache_control`) is not forwarded to OpenAI-compatible
+  providers, and streamed token counts are estimates when the provider
+  does not report usage. Reasoning does round-trip: an upstream
+  `reasoning_content` / `reasoning` field becomes an Anthropic
+  `thinking` block (empty `signature` — upstream reasoning has none, so
+  do not replay that history to the real Anthropic API), and assistant
+  thinking blocks are sent back upstream as `reasoning_content`, which
+  thinking-mode providers with tools require. `redacted_thinking`
+  blocks are dropped; they have no upstream equivalent.
 - `GET /health` for status checks (no key needed, localhost Host only);
   `GET /v1/models` requires the gateway key.
 - A localhost-only setup wizard at `/setup` for entering keys and ordering
