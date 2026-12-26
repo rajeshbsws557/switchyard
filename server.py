@@ -91,7 +91,7 @@ REQUEST_DEADLINE_SECONDS = _env_int("REQUEST_DEADLINE_SECONDS", 120, 5, 1800)
 # slow reasoning model does not look like a dead connection. The
 # deadline is measured from the last byte sent to the client, not the
 # last upstream chunk: upstream deltas Switchyard does not forward
-# (e.g. reasoning_content) must not suppress the keepalive. 0 disables.
+# (e.g. role-only deltas) must not suppress the keepalive. 0 disables.
 STREAM_KEEPALIVE_SECONDS = _env_int("STREAM_KEEPALIVE_SECONDS", 15, 0, 300)
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_CONCURRENT_HANDLERS = 32
@@ -526,6 +526,20 @@ def _image_part(block):
     return None
 
 
+def _reasoning_of(message):
+    """Reasoning text from an OpenAI-style message/delta, or "".
+
+    Reasoning models on OpenAI-compatible APIs return their chain of
+    thought beside the answer: DeepSeek-style providers use
+    ``reasoning_content``, others (e.g. OpenRouter) use ``reasoning``.
+    """
+    for field in ("reasoning_content", "reasoning"):
+        value = message.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def anthropic_to_openai(req):
     messages = []
     system_text = _text_of(req.get("system"))
@@ -539,6 +553,7 @@ def anthropic_to_openai(req):
             messages.append({"role": role, "content": content})
             continue
         text_parts, tool_calls, tool_results, images = [], [], [], []
+        thinking_parts = []
         tool_images = []
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
@@ -579,6 +594,16 @@ def anthropic_to_openai(req):
                 part = _image_part(block)
                 if part:
                     images.append(part)
+            elif btype == "thinking" and role == "assistant":
+                # Reasoning round-trip: thinking-mode providers with
+                # tools (e.g. DeepSeek) reject the next request with
+                # HTTP 400 unless every earlier assistant turn's
+                # reasoning_content is passed back in full. The
+                # Anthropic signature is meaningless upstream and is
+                # not forwarded; redacted_thinking is opaque Anthropic
+                # data with no upstream equivalent, so it is dropped.
+                if isinstance(block.get("thinking"), str):
+                    thinking_parts.append(block["thinking"])
         messages.extend(tool_results)
         if tool_images:
             messages.append({"role": "user", "content": [
@@ -586,6 +611,8 @@ def anthropic_to_openai(req):
                  "text": "(image returned by tool)"}] + tool_images})
         if role == "assistant":
             entry = {"role": "assistant", "content": "".join(text_parts) or None}
+            if thinking_parts:
+                entry["reasoning_content"] = "".join(thinking_parts)
             if tool_calls:
                 entry["tool_calls"] = tool_calls
             messages.append(entry)
@@ -659,6 +686,14 @@ def openai_to_anthropic(resp_json, model_id):
         and isinstance(choices[0], dict) else {}
     message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
     content = []
+    reasoning = _reasoning_of(message)
+    if reasoning:
+        # No Anthropic signature exists for upstream reasoning; an
+        # empty one keeps the block shape valid for Anthropic-format
+        # clients, which hand the text back on the next turn so it
+        # can round-trip as reasoning_content (see anthropic_to_openai).
+        content.append({"type": "thinking", "thinking": reasoning,
+                        "signature": ""})
     if isinstance(message.get("content"), str) and message["content"]:
         content.append({"type": "text", "text": message["content"]})
     for call in message.get("tool_calls") or []:
@@ -1544,6 +1579,15 @@ class Handler(BaseHTTPRequestHandler):
         def close_block():
             nonlocal open_block
             if open_block is not None:
+                if open_block == "thinking":
+                    # Anthropic streams end a thinking block with one
+                    # signature_delta before the stop; upstream
+                    # reasoning has no signature, so it is empty.
+                    send("content_block_delta",
+                         {"type": "content_block_delta",
+                          "index": block_index,
+                          "delta": {"type": "signature_delta",
+                                    "signature": ""}})
                 send("content_block_stop",
                      {"type": "content_block_stop", "index": block_index})
                 open_block = None
@@ -1635,6 +1679,24 @@ class Handler(BaseHTTPRequestHandler):
                     finish_reason = choice["finish_reason"]
                 delta = choice.get("delta") \
                     if isinstance(choice.get("delta"), dict) else {}
+                reasoning = _reasoning_of(delta)
+                if reasoning:
+                    if open_block != "thinking":
+                        close_block()
+                        block_index += 1
+                        open_block = "thinking"
+                        send("content_block_start",
+                             {"type": "content_block_start",
+                              "index": block_index,
+                              "content_block": {"type": "thinking",
+                                                "thinking": "",
+                                                "signature": ""}})
+                    output_chars += len(reasoning)
+                    send("content_block_delta",
+                         {"type": "content_block_delta",
+                          "index": block_index,
+                          "delta": {"type": "thinking_delta",
+                                    "thinking": reasoning}})
                 content = delta.get("content")
                 if isinstance(content, str) and content:
                     flush_pending_tools()
