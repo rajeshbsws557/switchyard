@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-27 — count_tokens estimate accuracy (day 6/30)
+
+- `/v1/messages/count_tokens` was `len(json.dumps(request)) // 4`,
+  which is wrong in both directions. A base64 screenshot counted as
+  text, so one image could report 100k+ tokens and trigger Claude
+  Code compaction on a nearly empty context; non-ASCII text was
+  charged for its `\uXXXX` JSON escapes (6 chars per character)
+  instead of its real token density; and model name, `max_tokens`,
+  metadata, and cache markers counted as if they were model input.
+- The endpoint now walks only model-visible content — system,
+  messages, tool definitions — weighting ASCII at ~4 chars/token and
+  non-ASCII at 0.75 tokens/char (CJK tokenises at roughly 1.4
+  chars/token), with per-turn/tool framing. Images use a fixed
+  ~1,600-token reserve (vision cost follows pixel geometry, capped
+  around there on standard-tier models, not encoded bytes),
+  documents a rough 2,000-token reserve, and opaque payloads
+  (thinking signatures, `redacted_thinking`, base64 data) are not
+  counted. It is still an estimate — there is no upstream tokenizer
+  in a zero-dependency gateway — and the response now says so with
+  an `X-Switchyard-Estimated: true` header.
+- 3 new tests (50 total). No config changes.
+
 ## 2026-12-26 — Thinking / reasoning round-trip (day 5/30)
 
 - Upstream reasoning was silently dropped in both directions.
