@@ -731,6 +731,72 @@ class SwitchyardTest(unittest.TestCase):
         self.assertIn("message_stop", body)
         self.assertNotIn("event: error", body)
 
+    # count_tokens estimate (day 6/30)
+    def test_count_tokens_image_is_fixed_reserve_not_base64(self):
+        # A ~400 KB base64 screenshot used to count as ~100k tokens
+        # (len(json.dumps(req)) // 4), enough to trigger compaction on
+        # an empty context. Image cost follows pixels, not bytes.
+        req = {"model": "auto", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image", "source": {"type": "base64",
+             "media_type": "image/png", "data": "A" * 400000}}]}]}
+        estimate = self.mod.estimate_input_tokens(req)
+        self.assertGreaterEqual(estimate, 1600)
+        self.assertLess(estimate, 1700)
+        # Same inside a tool result (screenshot returned by a tool).
+        req["messages"] = [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "image", "source": {"type": "base64",
+                 "media_type": "image/png", "data": "A" * 400000}}]}]}]
+        self.assertLess(self.mod.estimate_input_tokens(req), 1700)
+
+    def test_count_tokens_weights_non_ascii_and_ignores_non_content(self):
+        # CJK tokenises at roughly 1.4 chars/token, not 4: 400 CJK
+        # chars must count far above the old chars/4 = 100, but below
+        # the old json.dumps \uXXXX escape charge of 600.
+        cjk = {"messages": [{"role": "user", "content": "漢" * 400}]}
+        estimate = self.mod.estimate_input_tokens(cjk)
+        self.assertGreater(estimate, 250)
+        self.assertLess(estimate, 400)
+        # Model name, max_tokens, metadata, cache markers, thinking
+        # signatures, and redacted_thinking are not model input text.
+        base = {"messages": [{"role": "user", "content": "hello world"}]}
+        noisy = {"model": "some/very-long-model-name-here",
+                 "max_tokens": 128000, "stream": True,
+                 "metadata": {"user_id": "x" * 500},
+                 "system": [{"type": "text", "text": "be brief",
+                             "cache_control": {"type": "ephemeral"}}],
+                 "messages": [
+                     {"role": "assistant", "content": [
+                         {"type": "thinking", "thinking": "hmm",
+                          "signature": "S" * 5000},
+                         {"type": "redacted_thinking", "data": "R" * 5000}]},
+                     {"role": "user", "content": "hello world"}]}
+        self.assertLess(self.mod.estimate_input_tokens(noisy),
+                        self.mod.estimate_input_tokens(base) + 40)
+
+    def test_count_tokens_endpoint_marks_estimate(self):
+        status, headers, body = self.request(
+            "POST", "/v1/messages/count_tokens",
+            body={"model": "auto", "system": "you are helpful",
+                  "tools": [{"name": "get_weather",
+                             "description": "Get the weather",
+                             "input_schema": {"type": "object",
+                                              "properties": {
+                                                  "city": {"type": "string"}}}}],
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("X-Switchyard-Estimated"), "true")
+        tokens = json.loads(body)["input_tokens"]
+        # System + tool definition + message framing, not just "hi".
+        self.assertGreater(tokens, 20)
+        self.assertLess(tokens, 200)
+        status, _, _ = self.request(
+            "POST", "/v1/messages/count_tokens",
+            body={"messages": []})
+        self.assertEqual(status, 401)
+
     def _bad_port(self):
         os.environ["PORT"] = "-1"
         try:
