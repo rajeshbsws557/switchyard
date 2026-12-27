@@ -73,6 +73,13 @@ flowchart LR
   blocks are dropped; they have no upstream equivalent.
 - `GET /health` for status checks (no key needed, localhost Host only);
   `GET /v1/models` requires the gateway key.
+- `POST /v1/messages/count_tokens` returns a local estimate (header
+  `X-Switchyard-Estimated: true`), not a provider count: Switchyard has
+  no upstream tokenizer, so system/messages/tools are weighted by
+  script (non-ASCII text tokenises denser than ASCII) and images use a
+  fixed ~1,600-token reserve instead of counting their base64 bytes.
+  Good enough for Claude Code's `/context` and compaction timing; not a
+  billing number.
 - A localhost-only setup wizard at `/setup` for entering keys and ordering
   the fallback chain. Requests with a non-localhost `Host` header are
   rejected, which blocks DNS-rebinding pages from reaching it.
