@@ -540,6 +540,134 @@ def _reasoning_of(message):
     return ""
 
 
+# Fixed reserves for media whose token cost follows pixel/page geometry,
+# not encoded byte length. A standard-tier vision model caps an image at
+# roughly 1,600 tokens (Anthropic's width*height/750 rule after its
+# resize); counting the base64 payload as text instead made one
+# screenshot look like 100k+ tokens and could trigger compaction on a
+# nearly empty context. Documents are a rougher reserve: page count is
+# not visible without decoding the file, which a counter must not do.
+_IMAGE_TOKEN_ESTIMATE = 1600
+_DOCUMENT_TOKEN_ESTIMATE = 2000
+
+
+def _estimate_text_tokens(text):
+    """Rough token estimate for one text string.
+
+    ASCII averages about 4 characters per token on English/code.
+    Non-ASCII scripts tokenise far denser (CJK is roughly 1.4
+    characters per token), so each non-ASCII character is weighted
+    at 0.75 tokens instead of the 1.5 the old json.dumps() escape
+    (``\\uXXXX``, 6 chars / 4) accidentally charged, or the 0.25 a
+    plain chars/4 would charge.
+    """
+    if not text:
+        return 0.0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    return (len(text) - non_ascii) / 4.0 + non_ascii * 0.75
+
+
+def _estimate_value_tokens(value, depth=0, skip_keys=()):
+    """Estimate tokens for a JSON value (tool input / schema)."""
+    if depth > 20:
+        return 1.0
+    if isinstance(value, str):
+        return _estimate_text_tokens(value)
+    if isinstance(value, dict):
+        return sum(_estimate_text_tokens(str(k)) +
+                   _estimate_value_tokens(v, depth + 1, skip_keys) + 1.0
+                   for k, v in value.items() if k not in skip_keys)
+    if isinstance(value, list):
+        return sum(_estimate_value_tokens(v, depth + 1, skip_keys)
+                   for v in value)
+    return 1.0  # numbers, booleans, null
+
+
+def _estimate_block_tokens(block):
+    if isinstance(block, str):
+        return _estimate_text_tokens(block)
+    if not isinstance(block, dict):
+        return 0.0
+    btype = block.get("type")
+    if btype == "text":
+        text = block.get("text")
+        return _estimate_text_tokens(text) if isinstance(text, str) else 0.0
+    if btype == "thinking":
+        # Replayed reasoning is real upstream input (reasoning_content);
+        # its signature is not forwarded, so it is not counted.
+        text = block.get("thinking")
+        return _estimate_text_tokens(text) if isinstance(text, str) else 0.0
+    if btype == "redacted_thinking":
+        return 0.0  # dropped in translation; never reaches upstream
+    if btype == "tool_use":
+        name = block.get("name")
+        return 4.0 + (_estimate_text_tokens(name)
+                      if isinstance(name, str) else 0.0) \
+            + _estimate_value_tokens(block.get("input", {}))
+    if btype == "tool_result":
+        content = block.get("content")
+        if isinstance(content, list):
+            return 4.0 + sum(_estimate_block_tokens(b) for b in content)
+        return 4.0 + _estimate_block_tokens(content)
+    if btype == "image":
+        return float(_IMAGE_TOKEN_ESTIMATE)
+    if btype == "document":
+        source = block.get("source") \
+            if isinstance(block.get("source"), dict) else {}
+        total = 0.0
+        for field in ("title", "context"):
+            if isinstance(block.get(field), str):
+                total += _estimate_text_tokens(block[field])
+        if source.get("type") == "text" \
+                and isinstance(source.get("data"), str):
+            return total + _estimate_text_tokens(source["data"])
+        return total + _DOCUMENT_TOKEN_ESTIMATE
+    # Unknown block: count its visible fields, but never opaque payloads
+    # (base64 data, signatures, cache markers are not model input text).
+    return _estimate_value_tokens(
+        block, skip_keys=("data", "signature", "cache_control"))
+
+
+def estimate_input_tokens(req):
+    """Estimate input tokens for an Anthropic-format request.
+
+    Switchyard has no provider tokenizer (zero-dependency, and the
+    upstream model varies per fallback), so /v1/messages/count_tokens
+    is an estimate by design; Claude Code uses it for /context and
+    compaction timing, where being roughly right matters and being
+    50x off on an image does real damage. Only model-visible content
+    counts: system, messages, and tool definitions. Model name,
+    max_tokens, stream flags, metadata, and cache_control markers
+    are not input tokens and are ignored.
+    """
+    if not isinstance(req, dict):
+        return 1
+    total = 0.0
+    system = req.get("system")
+    if isinstance(system, str):
+        total += _estimate_text_tokens(system) + 4.0
+    elif isinstance(system, list):
+        total += sum(_estimate_block_tokens(b) for b in system) + 4.0
+    messages = req.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            total += 4.0  # role / turn framing
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += _estimate_text_tokens(content)
+            elif isinstance(content, list):
+                total += sum(_estimate_block_tokens(b) for b in content)
+    tools = req.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict):
+                total += 8.0 + _estimate_value_tokens(
+                    tool, skip_keys=("cache_control",))
+    return max(1, int(total + 0.999))
+
+
 def anthropic_to_openai(req):
     messages = []
     system_text = _text_of(req.get("system"))
@@ -1335,8 +1463,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"gateway_api_key": rotate_gateway_key(),
                                  "note": "Old key no longer works. Update Claude Code."})
         elif path == "/v1/messages/count_tokens":
-            text = json.dumps(req)
-            self.send_json(200, {"input_tokens": max(1, len(text) // 4)})
+            # Estimate only (no upstream tokenizer); say so in a header
+            # rather than dressing the number up as a native count.
+            self.send_json(200, {"input_tokens": estimate_input_tokens(req)},
+                           extra_headers={"X-Switchyard-Estimated": "true"})
         elif path == "/v1/messages":
             self._anthropic_messages(req)
         elif path == "/v1/chat/completions":
