@@ -797,6 +797,64 @@ class SwitchyardTest(unittest.TestCase):
             body={"messages": []})
         self.assertEqual(status, 401)
 
+    def test_key_optional_providers_not_configured_by_default(self):
+        # Kilo/Ollama work without a key, but a fresh install must not
+        # report them as configured: /health and the banner claimed
+        # providers the user never set up.
+        mod = self.mod
+        saved = {k: os.environ.pop(k, None) for k in
+                 ("KILO_API_KEY", "KILO_BASE_URL", "OLLAMA_BASE_URL")}
+        try:
+            self.assertFalse(mod.is_configured("kilo"))
+            self.assertFalse(mod.is_configured("ollama"))
+            self.assertNotIn("kilo", mod.configured_providers())
+            self.assertNotIn("ollama", mod.configured_providers())
+            # Opting in via the chain counts...
+            mod.FALLBACK_CHAIN = ["ollama/llama3.1"]
+            self.assertTrue(mod.is_configured("ollama"))
+            self.assertEqual(mod.candidates_for("auto"),
+                             ["ollama/llama3.1"])
+            # ...as does a saved key or a base-URL override.
+            mod.FALLBACK_CHAIN = ["openrouter/m-good"]
+            os.environ["KILO_API_KEY"] = "fake-kilo-key"
+            self.assertTrue(mod.is_configured("kilo"))
+            os.environ.pop("KILO_API_KEY")
+            os.environ["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434/v1"
+            self.assertTrue(mod.is_configured("ollama"))
+        finally:
+            for key, value in saved.items():
+                os.environ.pop(key, None)
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_empty_chain_error_names_the_cause(self):
+        # The old 503 always blamed a missing API key, even when the
+        # chain itself was empty or misspelled and no key could fix it.
+        mod = self.mod
+        mod.FALLBACK_CHAIN = []
+        with self.assertRaises(mod.UpstreamFailure) as ctx:
+            mod.call_with_fallback("auto", {"messages": []})
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn("FALLBACK_CHAIN is empty", ctx.exception.body)
+        mod.FALLBACK_CHAIN = ["deepsek/deepseek-flash", "nonsense"]
+        with self.assertRaises(mod.UpstreamFailure) as ctx:
+            mod.call_with_fallback("auto", {"messages": []})
+        self.assertIn("known provider", ctx.exception.body)
+        self.assertIn("deepsek/deepseek-flash", ctx.exception.body)
+        self.assertNotIn("saved API key", ctx.exception.body)
+        # A valid chain with no keys still gets the key guidance, and
+        # mentions the keyless options have to be enabled.
+        saved = os.environ.pop("DEEPSEEK_API_KEY", None)
+        try:
+            mod.FALLBACK_CHAIN = ["deepseek/deepseek-flash"]
+            with self.assertRaises(mod.UpstreamFailure) as ctx:
+                mod.call_with_fallback("auto", {"messages": []})
+            self.assertIn("saved API key", ctx.exception.body)
+            self.assertIn("Kilo free models", ctx.exception.body)
+        finally:
+            if saved is not None:
+                os.environ["DEEPSEEK_API_KEY"] = saved
+
     def _bad_port(self):
         os.environ["PORT"] = "-1"
         try:
