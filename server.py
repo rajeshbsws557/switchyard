@@ -192,12 +192,61 @@ PROVIDER_INFO = [
 
 
 def is_configured(provider):
+    """True only when the user actually opted this provider in.
+
+    Key providers need a saved key. Kilo and Ollama can work without
+    one (Kilo anonymously for free models only; Ollama locally, once
+    installed, running, and the model pulled), but that does not make
+    them configured on a fresh install: they count only with a saved
+    key, a <PROVIDER>_BASE_URL override, or an entry in
+    FALLBACK_CHAIN. Reporting them as configured unconditionally made
+    /health and the startup banner claim providers the user never set
+    up. An explicit provider/model request still works either way;
+    asking for it is the opt-in.
+    """
     if provider not in PROVIDERS:
         return False
-    if provider in KEY_OPTIONAL:
-        return True
     env = PROVIDERS[provider][1]
-    return env is None or bool(provider_key(env))
+    if env and provider_key(env):
+        return True
+    if provider not in KEY_OPTIONAL:
+        return False
+    if os.environ.get(f"{provider.upper()}_BASE_URL"):
+        return True
+    return any(entry.split("/", 1)[0] == provider
+               for entry in FALLBACK_CHAIN)
+
+
+def empty_chain_message():
+    """Why model=auto has nobody to try, naming the actual cause.
+
+    The old message always blamed a missing API key, which sent users
+    to paste keys when the real problem was an empty or misspelled
+    FALLBACK_CHAIN that no key could fix.
+    """
+    if not FALLBACK_CHAIN:
+        return ("FALLBACK_CHAIN is empty, so model=auto has no "
+                "provider to try. Open http://127.0.0.1:8787/setup, "
+                "enable at least one provider, and press Done.")
+    unknown = [entry for entry in FALLBACK_CHAIN
+               if "/" not in entry
+               or entry.split("/", 1)[0] not in PROVIDERS]
+    if len(unknown) == len(FALLBACK_CHAIN):
+        return ("No entry in FALLBACK_CHAIN names a known provider "
+                f"({redact(', '.join(unknown))[:200]}). Entries look "
+                "like provider/model, e.g. deepseek/deepseek-flash; "
+                "known providers: "
+                + ", ".join(PROVIDERS) + ". Fix the chain in "
+                "http://127.0.0.1:8787/setup or .env.")
+    message = ("No provider in the routing chain has a saved API key "
+               "yet. Open http://127.0.0.1:8787/setup, paste a key, "
+               "and press Done (Test alone does not save the key). "
+               "Kilo free models and a local Ollama need no key, but "
+               "still have to be enabled there.")
+    if unknown:
+        message += (" Also ignored as unknown: "
+                    + redact(", ".join(unknown))[:200] + ".")
+    return message
 
 
 def configured_providers():
@@ -412,9 +461,7 @@ def call_with_fallback(requested_model, payload, validate_json=False):
         raise UpstreamFailure(
             requested_model if isinstance(requested_model, str) else "auto",
             503,
-            "No provider in the routing chain has a saved API key yet. "
-            "Open http://127.0.0.1:8787/setup, paste a key, and press Done "
-            "(Test alone does not save the key).")
+            empty_chain_message())
     failures = []
     deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     for model_id in candidates:
@@ -968,6 +1015,8 @@ def setup_html():
         enabled = pid in chain_models
         model = chain_models.get(pid, info["model"])
         status = ('<span class="ok">key saved</span>' if has_key else
+                  '<span class="ok">free models need no key</span>'
+                  if pid == "kilo" else
                   '<span class="muted">no key yet</span>' if env_var else
                   '<span class="ok">no key needed</span>')
         key_field = ""
