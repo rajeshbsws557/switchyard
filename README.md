@@ -130,7 +130,10 @@ specific model, use `provider/model`, for example `deepseek/deepseek-flash`.
 
 All settings live in `.env` (copy `.env.example` to start; the setup
 wizard edits the same file). You only need keys for providers in your
-chain; Ollama needs no key.
+chain. Ollama needs no key and Kilo free models work without one,
+but neither is enabled until you turn it on in `/setup` or add it
+to `FALLBACK_CHAIN` — a fresh install reports no configured
+providers rather than claiming ones you never set up.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -142,7 +145,7 @@ chain; Ollama needs no key.
 | `REQUEST_DEADLINE_SECONDS` | `120` | Total budget across the whole fallback chain for one request. |
 | `STREAM_KEEPALIVE_SECONDS` | `15` | Send an SSE keepalive (Anthropic `ping` / OpenAI comment) after this many seconds with nothing sent to the client, so slow reasoning models do not look like a dead connection. `0` disables. |
 | `GATEWAY_API_KEY` | auto-generated | Optional fixed gateway key (min 32 chars); leave unset to use `.gateway_key`. |
-| `OPENROUTER_API_KEY` / `REQUESTY_API_KEY` / `KILO_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `CEREBRAS_API_KEY` / `OPENAI_API_KEY` | — | One key per provider you use. Kilo works without a key; a key raises its limits. |
+| `OPENROUTER_API_KEY` / `REQUESTY_API_KEY` / `KILO_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `CEREBRAS_API_KEY` / `OPENAI_API_KEY` | — | One key per provider you use. Kilo free models work without a key (other Kilo models need one); a key raises its limits. |
 | `<PROVIDER>_BASE_URL` | provider default | Advanced override, e.g. `OLLAMA_BASE_URL=http://127.0.0.1:11434/v1`. |
 
 ## Troubleshooting
@@ -153,8 +156,9 @@ chain; Ollama needs no key.
 - **"Invalid or missing gateway API key" (401)** — your client's token
   does not match `.gateway_key`. Re-copy it, and make sure
   `ANTHROPIC_API_KEY` is unset so Claude Code does not prefer it.
-- **"Configured providers: none yet"** — no provider keys found. Add at
-  least one `*_API_KEY` to `.env`, or use the `/setup` wizard, then restart.
+- **"Configured providers: none yet"** — nothing is set up yet. Add at
+  least one `*_API_KEY` to `.env`, or enable a provider (Kilo free
+  models and local Ollama need no key) in the `/setup` wizard.
 - **Every provider fails / 429s** — test each key in the wizard, confirm
   the model IDs in `FALLBACK_CHAIN` still exist in each provider's
   catalog, and put a dependable pay-as-you-go model last.
