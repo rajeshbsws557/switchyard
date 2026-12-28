@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-28 — Honest provider configuration (day 7/30)
+
+- Kilo and Ollama were reported as configured on every install,
+  key or no key, enabled or not: `/health`, `/v1/models` context,
+  and the startup banner claimed providers the user never set up.
+  Keyless does not mean configured — Kilo's anonymous access covers
+  free models only, and Ollama still has to be installed, running,
+  and have the model pulled. They now count as configured only
+  with a saved key, a `<PROVIDER>_BASE_URL` override, or an entry
+  in `FALLBACK_CHAIN` (enabling them in `/setup` writes that
+  entry). An explicit `provider/model` request still works either
+  way; asking for it is the opt-in. A fresh install now honestly
+  reports `providers: []` / "none yet".
+- The `model=auto` 503 when nobody could be tried always blamed a
+  missing API key, even when `FALLBACK_CHAIN` was empty or every
+  entry was misspelled — cases no key can fix. The error now names
+  the actual cause (empty chain, unknown providers with the known
+  list, or genuinely no saved key, noting Kilo free models and
+  local Ollama still need enabling). The setup card for Kilo now
+  says "free models need no key" instead of "no key yet", and
+  `.env.example`'s Ollama example gained its missing `/v1`.
+- 2 new tests (52 total). No config changes; existing chains that
+  already list Kilo/Ollama behave exactly as before.
+
 ## 2026-12-27 — count_tokens estimate accuracy (day 6/30)
 
 - `/v1/messages/count_tokens` was `len(json.dumps(request)) // 4`,
