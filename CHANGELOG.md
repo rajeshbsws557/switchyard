@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-29 — Claude Code launcher reads the server's key (day 8/30)
+
+- `claude-code.bat` read `.gateway_key` unconditionally and hardcoded
+  port 8787, but the server prefers `GATEWAY_API_KEY` from `.env`
+  over `.gateway_key` and honours `HOST`/`PORT` from `.env`. Anyone
+  who set a key or port in `.env` launched Claude Code with a stale
+  token (401) or the wrong address — or was told to run `start.bat`
+  first because no `.gateway_key` existed, even with the server
+  already running. The setup wizard's Open Claude Code button had
+  the same bug on Windows, since it launched the batch file.
+- The launcher now lives in `server.py --claude [args...]`, built
+  from the server's own configuration, and `claude-code.bat` is a
+  thin wrapper around it. Parsing `.env` in batch was rejected: a
+  key containing `%`, `&` or `!` would be corrupted or split into
+  commands. Extra arguments pass through to Claude Code, its exit
+  code is propagated, a missing `claude` on PATH exits 127 with a
+  clear message, and it warns when the server does not seem to be
+  running. npm's Windows `claude.cmd` shim is run via `cmd /c`,
+  since CreateProcess cannot execute a batch file directly.
+- Provider keys are stripped from Claude Code's environment before
+  launch (they share the server process's environment via `.env`,
+  and Claude Code runs shell tools), as is any leftover
+  `ANTHROPIC_API_KEY`. The macOS/Linux Open Claude Code paths now
+  run the same launcher, so the gateway token no longer appears in
+  the AppleScript text. No config changes; the double-click flow is
+  unchanged.
+- 3 new tests (55 total).
+
 ## 2026-12-28 — Honest provider configuration (day 7/30)
 
 - Kilo and Ollama were reported as configured on every install,
