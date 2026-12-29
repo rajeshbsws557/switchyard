@@ -33,6 +33,8 @@ import platform
 import queue
 import re
 import secrets
+import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -961,18 +963,93 @@ def restart_server():
     threading.Thread(target=_restart, daemon=True).start()
 
 
+def _client_host():
+    """Host a local client should dial. A wildcard bind address is not
+    a dial address, so map it back to loopback."""
+    return "127.0.0.1" if HOST in ("0.0.0.0", "::", "") else HOST
+
+
+def claude_env(base_env=None):
+    """Environment for a Claude Code child process.
+
+    Built from this process's own configuration, so the token is the
+    key the server actually accepts: GATEWAY_API_KEY from .env when
+    set, else .gateway_key. The old claude-code.bat read .gateway_key
+    unconditionally (and hardcoded port 8787), so anyone who set a
+    key or port in .env launched Claude Code with a stale token or
+    the wrong address and got a 401 that blamed the key file.
+
+    Provider keys are stripped: they live in this process's
+    environment (loaded from .env), and Claude Code runs shell tools
+    whose environment would otherwise expose every provider key.
+    ANTHROPIC_API_KEY is removed too, so a leftover Anthropic key
+    cannot take precedence over the gateway token.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for _base, key_var in _PROVIDER_DEFAULTS.values():
+        if key_var:
+            env.pop(key_var, None)
+    env.pop("GATEWAY_API_KEY", None)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.update(
+        ANTHROPIC_BASE_URL=f"http://{_client_host()}:{PORT}",
+        ANTHROPIC_AUTH_TOKEN=GATEWAY_API_KEY,
+        ANTHROPIC_MODEL="auto",
+        ANTHROPIC_SMALL_FAST_MODEL="auto",
+        ANTHROPIC_CUSTOM_MODEL_OPTION="auto",
+        ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Smart routing (auto)",
+        ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION=(
+            "Switchyard fallback chain"))
+    return env
+
+
+def _server_reachable(host, port, timeout=0.3):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def launch_claude_code(args, runner=None, which=None, check_server=True):
+    """`server.py --claude [args...]`: launch Claude Code wired to
+    this gateway, passing extra arguments through. Returns the child
+    exit code (127 when Claude Code cannot be launched at all).
+
+    This is the one launcher every entry point shares — claude-code.bat
+    delegates here instead of parsing .env in batch, where a key
+    containing %, & or ! would be corrupted or split into commands.
+    """
+    runner = runner or subprocess.run
+    which = which or shutil.which
+    exe = which("claude")
+    if not exe:
+        sys.stderr.write(
+            "Error: 'claude' was not found on PATH. Install Claude "
+            "Code, make sure `claude --version` works in a terminal, "
+            "then run this again.\n")
+        return 127
+    if check_server and not _server_reachable(_client_host(), PORT):
+        sys.stderr.write(
+            f"warning: Switchyard does not seem to be running at "
+            f"http://{_client_host()}:{PORT} — start it first "
+            "(start.bat on Windows, python3 server.py elsewhere). "
+            "Launching Claude Code anyway.\n")
+    cmd = [exe, *args]
+    if exe.lower().endswith((".bat", ".cmd")):
+        # npm installs Claude Code as a .cmd shim on Windows, and
+        # CreateProcess cannot execute a batch file directly.
+        cmd = [os.environ.get("COMSPEC", "cmd"), "/c", exe, *args]
+    try:
+        return runner(cmd, env=claude_env()).returncode
+    except OSError as exc:
+        sys.stderr.write(f"Error: could not launch Claude Code ({exc}).\n")
+        return 127
+
+
 def open_claude_code():
     """Open Claude Code in a new terminal, wired to this router."""
-    env = dict(os.environ,
-               ANTHROPIC_BASE_URL=f"http://{HOST}:{PORT}",
-               ANTHROPIC_AUTH_TOKEN=GATEWAY_API_KEY,
-               ANTHROPIC_MODEL="auto",
-               ANTHROPIC_SMALL_FAST_MODEL="auto",
-               ANTHROPIC_CUSTOM_MODEL_OPTION="auto",
-               ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Smart routing (auto)",
-               ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="Switchyard fallback chain")
-    # Claude Code may use the wrong credential if both are set.
-    env.pop("ANTHROPIC_API_KEY", None)
+    env = claude_env()
     system = platform.system()
     try:
         if system == "Windows":
@@ -980,22 +1057,32 @@ def open_claude_code():
             subprocess.Popen(["cmd", "/c", "start", "cmd", "/k", bat],
                              cwd=BASE_DIR, env=env)
         elif system == "Darwin":
-            script = (f'unset ANTHROPIC_API_KEY; '
-                      f'export ANTHROPIC_BASE_URL=http://{HOST}:{PORT} '
-                      f'ANTHROPIC_AUTH_TOKEN={GATEWAY_API_KEY} '
-                      f'ANTHROPIC_MODEL=auto ANTHROPIC_SMALL_FAST_MODEL=auto; claude')
-            subprocess.Popen(["osascript", "-e",
-                              f'tell application "Terminal" to do script "{script}"'],
-                             env=env)
+            # Run the shared launcher in Terminal. The gateway token
+            # never enters the AppleScript text (where it would sit in
+            # the osascript argument list); --claude reads the same
+            # .env/.gateway_key the server does.
+            shell_cmd = (
+                f"cd {shlex.quote(BASE_DIR)} && "
+                f"{shlex.quote(sys.executable or 'python3')} "
+                "server.py --claude")
+            script = ('tell application "Terminal" to do script "'
+                      + shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+                      + '"')
+            subprocess.Popen(["osascript", "-e", script], env=env)
         else:
-            for term in (["gnome-terminal", "--"], ["konsole", "-e"], ["xterm", "-e"]):
+            for term in (["gnome-terminal", "--"], ["konsole", "-e"],
+                         ["xterm", "-e"]):
                 try:
-                    subprocess.Popen(term + ["bash", "-lc", "claude"], env=env)
+                    subprocess.Popen(
+                        term + [sys.executable or "python3",
+                                os.path.abspath(__file__), "--claude"],
+                        env=env)
                     break
                 except FileNotFoundError:
                     continue
             else:
-                return False, "No terminal found. Run claude-code.bat / set the env vars manually."
+                return False, ("No terminal found. Run "
+                               "`python3 server.py --claude` manually.")
     except OSError as exc:
         return False, str(exc)
     return True, "Claude Code opening in a new terminal window."
@@ -1998,6 +2085,10 @@ class GatewayServer(ThreadingHTTPServer):
 
 
 def main():
+    if "--claude" in sys.argv:
+        # Everything after --claude belongs to Claude Code.
+        idx = sys.argv.index("--claude")
+        raise SystemExit(launch_claude_code(sys.argv[idx + 1:]))
     if "--generate-key" in sys.argv:
         if _KEY_FROM_ENV:
             raise SystemExit(
