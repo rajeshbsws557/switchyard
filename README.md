@@ -113,7 +113,24 @@ keeps its old key until restarted. If you set `GATEWAY_API_KEY` in `.env`
 (minimum 32 characters), that value takes precedence over `.gateway_key`;
 rotate by editing `.env` and restarting.
 
-## Using it with Claude Code manually
+## Using it with Claude Code
+
+The launcher sets everything up from the same configuration the
+server uses — `GATEWAY_API_KEY` from `.env` when set, otherwise
+`.gateway_key`, plus `HOST`/`PORT` from `.env` — so there is no key
+to copy by hand:
+
+```bash
+python3 server.py --claude            # extra args pass through
+python3 server.py --claude -p "explain this repo"
+```
+
+On Windows, double-clicking `claude-code.bat` does the same thing.
+Provider keys are removed from Claude Code's environment before it
+starts, so its shell tools cannot read them. It warns (but still
+launches) if the server does not seem to be running.
+
+Manually, the equivalent is:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
@@ -154,8 +171,12 @@ providers rather than claiming ones you never set up.
   running, or something else uses port 8787. Stop it, or set a different
   `PORT` in `.env` (and update your client's base URL to match).
 - **"Invalid or missing gateway API key" (401)** — your client's token
-  does not match `.gateway_key`. Re-copy it, and make sure
-  `ANTHROPIC_API_KEY` is unset so Claude Code does not prefer it.
+  does not match the gateway key: `GATEWAY_API_KEY` in `.env` if you
+  set one (it takes precedence), otherwise `.gateway_key`.
+  `claude-code.bat` / `python3 server.py --claude` read the same
+  source the server does, so prefer them over copying a key by hand,
+  and make sure `ANTHROPIC_API_KEY` is unset so Claude Code does not
+  prefer it.
 - **"Configured providers: none yet"** — nothing is set up yet. Add at
   least one `*_API_KEY` to `.env`, or enable a provider (Kilo free
   models and local Ollama need no key) in the `/setup` wizard.
