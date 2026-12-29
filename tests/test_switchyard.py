@@ -855,6 +855,78 @@ class SwitchyardTest(unittest.TestCase):
             if saved is not None:
                 os.environ["DEEPSEEK_API_KEY"] = saved
 
+    def test_claude_env_uses_gateway_key_and_strips_secrets(self):
+        # The launcher must hand Claude Code the key the server
+        # accepts (here the .env GATEWAY_API_KEY the test module was
+        # loaded with), at the configured address — and none of the
+        # provider keys that share this process's environment, since
+        # Claude Code shell tools inherit it.
+        mod = self.mod
+        old_host, old_port = mod.HOST, mod.PORT
+        mod.HOST, mod.PORT = "0.0.0.0", 9999
+        try:
+            env = mod.claude_env({
+                "ANTHROPIC_API_KEY": "leftover-anthropic-key",
+                "OPENROUTER_API_KEY": "fake-openrouter-key",
+                "GATEWAY_API_KEY": TEST_KEY,
+                "UNRELATED": "kept",
+            })
+        finally:
+            mod.HOST, mod.PORT = old_host, old_port
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], TEST_KEY)
+        # Wildcard bind is not a dial address.
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9999")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "auto")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("OPENROUTER_API_KEY", env)
+        self.assertNotIn("GATEWAY_API_KEY", env)
+        self.assertEqual(env["UNRELATED"], "kept")
+
+    def test_launch_claude_code_shim_args_and_missing(self):
+        mod = self.mod
+        calls = []
+
+        class Done:
+            returncode = 7
+
+        def fake_runner(cmd, env=None):
+            calls.append((cmd, env))
+            return Done()
+
+        # npm's Windows shim is a .cmd file, which CreateProcess
+        # cannot run directly; it must go through cmd /c.
+        rc = mod.launch_claude_code(
+            ["-p", "hi"], runner=fake_runner,
+            which=lambda name: r"C:\npm\claude.cmd", check_server=False)
+        self.assertEqual(rc, 7)
+        cmd, env = calls[0]
+        self.assertEqual(cmd[1:], ["/c", r"C:\npm\claude.cmd", "-p", "hi"])
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], TEST_KEY)
+        self.assertNotIn("OPENROUTER_API_KEY", env)
+        # A plain executable is run as-is.
+        rc = mod.launch_claude_code(
+            [], runner=fake_runner,
+            which=lambda name: "/usr/bin/claude", check_server=False)
+        self.assertEqual(rc, 7)
+        self.assertEqual(calls[1][0], ["/usr/bin/claude"])
+        # No Claude Code on PATH: clear failure, nothing launched.
+        rc = mod.launch_claude_code(
+            [], runner=fake_runner, which=lambda name: None,
+            check_server=False)
+        self.assertEqual(rc, 127)
+        self.assertEqual(len(calls), 2)
+
+    def test_claude_code_bat_delegates_to_python_launcher(self):
+        # Regression guard for the .env-key bug: the batch file must
+        # not read .gateway_key itself or hardcode the port; server.py
+        # --claude owns key/address resolution.
+        with open(os.path.join(REPO, "claude-code.bat"),
+                  encoding="utf-8") as fh:
+            bat = fh.read()
+        self.assertIn("server.py --claude", bat)
+        self.assertNotIn("set /p", bat)
+        self.assertNotIn("8787", bat)
+
     def _bad_port(self):
         os.environ["PORT"] = "-1"
         try:
