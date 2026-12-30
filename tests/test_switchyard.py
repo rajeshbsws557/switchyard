@@ -290,6 +290,65 @@ class SwitchyardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["gateway_api_key"], TEST_KEY)
 
+    # CORS: loopback browser UIs only, never /setup or public origins
+    def test_cors_preflight_loopback_origin(self):
+        status, headers, body = self.request(
+            "OPTIONS", "/v1/chat/completions", headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers":
+                    "authorization, content-type"})
+        self.assertEqual(status, 204)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"),
+                         "http://localhost:3000")
+        self.assertIn("POST", headers.get(
+            "Access-Control-Allow-Methods", ""))
+        allowed = headers.get("Access-Control-Allow-Headers", "")
+        self.assertIn("Authorization", allowed)
+        self.assertNotIn("X-Setup", allowed)
+        self.assertEqual(headers.get("Vary"), "Origin")
+
+    def test_cors_preflight_private_network_loopback_only(self):
+        status, headers, _ = self.request(
+            "OPTIONS", "/v1/models", headers={
+                "Origin": "http://127.0.0.1:8080",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true"})
+        self.assertEqual(status, 204)
+        self.assertEqual(
+            headers.get("Access-Control-Allow-Private-Network"), "true")
+
+    def test_cors_public_origin_and_setup_path_rejected(self):
+        for path, origin in (
+                ("/v1/chat/completions", "https://evil.example"),
+                ("/setup/reveal-key", "http://localhost:3000"),
+                ("/admin/generate-key", "http://localhost:3000"),
+                ("/v1/models", "http://localhost.evil.example"),
+                ("/v1/models", "null")):
+            status, headers, _ = self.request(
+                "OPTIONS", path, headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST"})
+            self.assertEqual(status, 405, (path, origin))
+            self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_cors_actual_response_and_auth_still_required(self):
+        # Preflight passing must not weaken auth on the real request,
+        # and the 401 must carry CORS headers so the browser UI can
+        # read the error instead of a generic network failure.
+        status, headers, _ = self.request(
+            "GET", "/v1/models",
+            headers={"Origin": "http://localhost:3000"})
+        self.assertEqual(status, 401)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"),
+                         "http://localhost:3000")
+        status, headers, _ = self.request(
+            "GET", "/v1/models", headers={
+                **self.auth(), "Origin": "https://evil.example"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
     # P0-4 env injection
     def test_save_env_rejects_injection(self):
         with self.assertRaises(ValueError):
