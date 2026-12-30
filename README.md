@@ -208,6 +208,13 @@ providers rather than claiming ones you never set up.
 - **Logging.** Prompts are not logged. Fallback log lines contain only
   the provider/model and HTTP status; upstream error bodies (which can
   echo key prefixes) are never forwarded to clients or written to logs.
+- **Browser clients.** A local web UI (another localhost port) can call
+  `/v1/*` and `/health`: CORS preflights are answered for loopback
+  origins only (`localhost`, `127.0.0.1`, `[::1]`, any port), echoing
+  the exact origin, never `*`. Public websites get no CORS grant, and
+  `/setup` / `/admin` are never CORS-enabled, so a random web page
+  cannot reach the key-reveal or config endpoints from your browser.
+  The gateway key is still required on every real request.
 - **Keys stay local.** Provider keys live in your `.env`; the gateway key
   lives in `.gateway_key`. Both are gitignored. Never commit or share them.
 - **Rotate if exposed.** If a key appears in a screenshot, zip, or repo,
