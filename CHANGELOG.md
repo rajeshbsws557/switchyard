@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-30 — Loopback-only CORS for browser clients (day 9/30)
+
+- Every `OPTIONS` request returned 405 with no CORS headers, so any
+  browser client — a local chat UI or a dev server on another
+  localhost port — was blocked before its first call: JSON plus an
+  `Authorization` header always triggers a preflight, and the
+  preflight never carries the key, so it cannot be auth-gated
+  either. Claude Code and curl never noticed; browsers always did.
+- Preflights on `/v1/*` and `/health` now return 204 for loopback
+  origins only (`localhost`, `127.0.0.1`, `[::1]`, any port,
+  http/https), echoing the exact origin (never `*`) with
+  `Vary: Origin`, allowed headers `Authorization`, `Content-Type`,
+  `x-api-key`, `anthropic-version`, `anthropic-beta`, and a 600s
+  preflight cache. Chrome Private Network Access preflights from
+  those origins get `Access-Control-Allow-Private-Network: true`.
+  Actual responses (errors and streams included) carry the same
+  exact-origin grant plus exposed `Retry-After` /
+  `X-Switchyard-Estimated`, so a UI can read a 401/429 instead of
+  a generic network failure.
+- Deliberately not granted: public origins (a wildcard would let
+  any website drive the gateway from a visitor's browser) and the
+  `/setup` / `/admin` paths at any origin — setup's `X-Setup`
+  header defence relies on cross-origin preflight failing, and
+  `X-Setup` is not an allowed CORS header. Auth on real requests
+  is unchanged. No config changes.
+- 4 new tests (59 total).
+
 ## 2026-12-29 — Claude Code launcher reads the server's key (day 8/30)
 
 - `claude-code.bat` read `.gateway_key` unconditionally and hardcoded
