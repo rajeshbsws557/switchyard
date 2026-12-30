@@ -1381,6 +1381,46 @@ class Handler(BaseHTTPRequestHandler):
         self._response_started = True
         for name, value in _SECURITY_HEADERS:
             self.send_header(name, value)
+        origin = self._cors_origin()
+        if origin:
+            # Exact-origin echo (never "*") so a local browser UI can
+            # read the response, errors included. _cors_origin only
+            # accepts loopback origins on API paths, so /setup and
+            # /admin never become cross-origin readable.
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Expose-Headers",
+                             "Retry-After, X-Switchyard-Estimated")
+            self.send_header("Vary", "Origin")
+
+    def _cors_origin(self):
+        """Loopback Origin for an API path, else None.
+
+        Browser clients (a local chat UI, a dev server on another
+        port) are cross-origin to Switchyard even on the same
+        machine, and JSON + Authorization always triggers a CORS
+        preflight. Public origins get nothing: a wildcard here
+        would let any website drive the gateway from the visitor's
+        browser, and /setup must stay unreachable cross-origin
+        (its X-Setup header defence relies on preflight failing).
+        """
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if path != "/health" and not path.startswith("/v1/"):
+            return None
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin or origin == "null":
+            return None
+        try:
+            parsed = urllib.parse.urlparse(origin)
+            port = parsed.port  # raises on a malformed port
+        except ValueError:
+            return None
+        if (parsed.scheme not in ("http", "https")
+                or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parsed.username or parsed.password
+                or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment):
+            return None
+        return origin
 
     # -- dispatch: Host validation + never drop a connection silently ----
     def _host_ok(self):
@@ -1450,7 +1490,36 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch(self._method_not_allowed)
 
     def do_OPTIONS(self):
-        self._dispatch(self._method_not_allowed)
+        self._dispatch(self._do_OPTIONS)
+
+    def _do_OPTIONS(self):
+        # CORS preflight: browsers send it without the Authorization
+        # header, so it must be answered before (and without) auth,
+        # while the real request still requires the gateway key.
+        # Non-loopback origins and non-API paths keep the old 405,
+        # with no Access-Control-Allow-Origin for the browser to
+        # accept. X-Setup is deliberately not an allowed header.
+        if not self._cors_origin():
+            return self._method_not_allowed()
+        requested = (self.headers.get(
+            "Access-Control-Request-Method") or "").strip().upper()
+        if requested and requested not in ("GET", "POST", "HEAD"):
+            return self._method_not_allowed()
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods",
+                         "GET, POST, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Authorization, Content-Type, x-api-key, "
+                         "anthropic-version, anthropic-beta")
+        self.send_header("Access-Control-Max-Age", "600")
+        if (self.headers.get("Access-Control-Request-Private-Network")
+                or "").strip().lower() == "true":
+            # Chrome Private Network Access: only ever granted to
+            # the loopback origins _cors_origin already accepted.
+            self.send_header("Access-Control-Allow-Private-Network",
+                             "true")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     # -- helpers -----------------------------------------------------------
     def send_json(self, status, payload, extra_headers=None):
