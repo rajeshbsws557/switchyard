@@ -93,7 +93,8 @@ cd switchyard
 
 
 Windows: double-click `start.bat`. It creates `.env` on first run, starts
-the server, and opens the setup wizard in your browser. Add your provider
+the server, and opens the setup wizard in your browser once the server is
+listening (at the `HOST`/`PORT` from `.env`, if you changed them). Add your provider
 keys, order the chain, press **Done — Save & Restart**, then double-click
 `claude-code.bat` to launch Claude Code through the router.
 
@@ -102,6 +103,7 @@ Linux/macOS:
 ```bash
 cp .env.example .env   # fill in your provider keys
 python3 server.py      # or ./start.sh
+python3 server.py --open-setup   # also open the setup wizard in a browser
 ```
 
 Verify it is up: `curl http://127.0.0.1:8787/health`. On first run a
