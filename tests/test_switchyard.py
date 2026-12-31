@@ -986,6 +986,70 @@ class SwitchyardTest(unittest.TestCase):
         self.assertNotIn("set /p", bat)
         self.assertNotIn("8787", bat)
 
+    def test_setup_url_uses_server_host_and_port(self):
+        # start.bat hardcoded 127.0.0.1:8787; the wizard URL must come
+        # from the server's own HOST/PORT, with a wildcard bind mapped
+        # back to loopback and an IPv6 literal bracketed.
+        mod = self.mod
+        old_host, old_port = mod.HOST, mod.PORT
+        try:
+            mod.HOST, mod.PORT = "127.0.0.1", 9999
+            self.assertEqual(mod.setup_url(),
+                             "http://127.0.0.1:9999/setup")
+            mod.HOST = "0.0.0.0"
+            self.assertEqual(mod.setup_url(),
+                             "http://127.0.0.1:9999/setup")
+            mod.HOST = "::1"
+            self.assertEqual(mod.setup_url(),
+                             "http://[::1]:9999/setup")
+        finally:
+            mod.HOST, mod.PORT = old_host, old_port
+
+    def test_open_setup_page_never_raises(self):
+        mod = self.mod
+        opened = []
+        self.assertTrue(mod.open_setup_page(
+            opener=lambda url: opened.append(url) or True))
+        self.assertEqual(opened, [mod.setup_url()])
+        # No browser / browser error: warn and keep serving, never
+        # take the gateway down with the browser.
+        self.assertFalse(mod.open_setup_page(opener=lambda url: False))
+
+        def boom(url):
+            raise OSError("no browser")
+        self.assertFalse(mod.open_setup_page(opener=boom))
+
+    def test_should_open_setup_only_on_explicit_start(self):
+        mod = self.mod
+        self.assertTrue(mod.should_open_setup(["server.py", "--open-setup"]))
+        self.assertFalse(mod.should_open_setup(["server.py"]))
+        # A setup-save restart must not spawn another tab.
+        self.assertFalse(mod.should_open_setup(
+            ["server.py", "--open-setup", "--restarted"]))
+
+    def test_start_bat_delegates_browser_open_to_server(self):
+        # Regression guard for the browser-timing bug: start.bat must
+        # not open the setup URL itself (it raced the server into a
+        # connection-refused page) or hardcode the port.
+        with open(os.path.join(REPO, "start.bat"),
+                  encoding="utf-8") as fh:
+            bat = fh.read()
+        self.assertIn("server.py --open-setup", bat)
+        self.assertNotIn('start "" http', bat)
+        self.assertNotIn("8787", bat)
+        # And in server.py the browser opens only after the socket is
+        # bound/listening (GatewayServer construction) and before
+        # serve_forever, in a thread so a blocking browser cannot
+        # delay serving.
+        with open(os.path.join(REPO, "server.py"),
+                  encoding="utf-8") as fh:
+            src = fh.read()
+        main_src = src[src.index("def main():"):]
+        self.assertLess(main_src.index("server = GatewayServer"),
+                        main_src.index("target=open_setup_page"))
+        self.assertLess(main_src.index("target=open_setup_page"),
+                        main_src.index("server.serve_forever()"))
+
     def _bad_port(self):
         os.environ["PORT"] = "-1"
         try:
