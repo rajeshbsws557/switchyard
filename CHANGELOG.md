@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-31 — Setup wizard opens after the server is listening (day 10/30)
+
+- `start.bat` opened the setup URL in the browser before Python had
+  even started, so the browser raced the server and often landed on
+  a connection-refused page that needed a manual refresh. It also
+  hardcoded port 8787, so anyone who set `PORT` in `.env` got a tab
+  pointing at nothing — the same hardcoded-address bug the Claude
+  Code launcher had until day 8.
+- The browser now opens from `server.py --open-setup`, which
+  `start.bat` passes: only after the server socket is bound and
+  listening (connections queue in the backlog, so the browser cannot
+  beat the server to the port), at the `HOST`/`PORT` the server
+  actually bound — wildcard binds map back to loopback, IPv6
+  literals are bracketed. It runs in a daemon thread because
+  `webbrowser.open` can block with a text-mode browser on Unix, and
+  a browser failure is a warning with the URL to open manually,
+  never a dead gateway. A setup-save restart does not reopen the
+  wizard. `python3 server.py --open-setup` works on Linux/macOS too;
+  plain `python3 server.py` opens nothing, as before. `start.bat`
+  also propagates the server exit code and only pauses for
+  double-click (no-argument) runs.
+- 4 new tests (63 total).
+
 ## 2026-12-30 — Loopback-only CORS for browser clients (day 9/30)
 
 - Every `OPTIONS` request returned 405 with no CORS headers, so any
