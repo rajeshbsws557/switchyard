@@ -969,6 +969,54 @@ def _client_host():
     return "127.0.0.1" if HOST in ("0.0.0.0", "::", "") else HOST
 
 
+def setup_url():
+    """Setup wizard URL for a local browser, from the server's own
+    HOST/PORT. start.bat used to hardcode 127.0.0.1:8787, so anyone
+    who set PORT in .env got a browser tab pointing at nothing."""
+    host = _client_host()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"  # IPv6 literal needs brackets in a URL
+    return f"http://{host}:{PORT}/setup"
+
+
+def should_open_setup(argv):
+    """`--open-setup` (passed by start.bat) opens the wizard once the
+    server is listening. A setup-save restart (`--restarted`) must
+    not spawn another tab on top of the one the user just used."""
+    return "--open-setup" in argv and "--restarted" not in argv
+
+
+def open_setup_page(opener=None):
+    """Open the setup wizard in the default browser; never raise.
+
+    Only called after GatewayServer is constructed: TCPServer binds
+    and activates the socket in its constructor, so the port is
+    already listening (connections queue in the backlog) and the
+    browser cannot race ahead of the server into a connection-refused
+    page, which is what start.bat's `start http://...` before Python
+    even launched produced. main() runs this in a daemon thread
+    because webbrowser.open can block until exit with a text-mode
+    browser on Unix, and that must not delay serve_forever().
+    A browser failure is a warning, never a dead gateway.
+    """
+    url = setup_url()
+    try:
+        if opener is None:
+            import webbrowser
+            opener = webbrowser.open
+        opened = opener(url)
+    except Exception as exc:  # any browser failure: warn, keep serving
+        sys.stderr.write(
+            f"warning: could not open a browser ({exc}). "
+            f"Open {url} manually.\n")
+        return False
+    if not opened:
+        sys.stderr.write(
+            f"warning: no browser opened. Open {url} manually.\n")
+        return False
+    return True
+
+
 def claude_env(base_env=None):
     """Environment for a Claude Code child process.
 
@@ -2181,7 +2229,7 @@ def main():
             "Is another copy of the router already running? "
             "Stop it, or set a different PORT in .env.")
     print(f"Switchyard: http://{HOST}:{PORT}")
-    print(f"Setup wizard:    http://{HOST}:{PORT}/setup")
+    print(f"Setup wizard:    {setup_url()}")
     print(f"Gateway API key: {GATEWAY_API_KEY}"
           + ("  <- auto-generated, saved in .gateway_key" if _KEY_WAS_GENERATED else ""))
     print(f"Configured providers: {', '.join(configured_providers()) or 'none yet — add keys to .env'}")
@@ -2191,6 +2239,12 @@ def main():
     print(f"  export ANTHROPIC_AUTH_TOKEN={GATEWAY_API_KEY}")
     print("  export ANTHROPIC_MODEL=auto")
     print("  export ANTHROPIC_SMALL_FAST_MODEL=auto")
+    if should_open_setup(sys.argv):
+        # The socket is already listening (the constructor binds and
+        # activates it), so the browser cannot beat the server to the
+        # port. Daemon thread: webbrowser.open may block with a
+        # text-mode browser, and serving must not wait for it.
+        threading.Thread(target=open_setup_page, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
