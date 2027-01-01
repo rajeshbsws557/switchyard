@@ -1,5 +1,30 @@
 # Changelog
 
+## 2027-01-01 — Log lines cannot leak query strings or forge entries (day 11/30)
+
+- The access log wrote the raw request target (`self.path`) to stderr,
+  query string included — exactly where tokens end up
+  (`/v1/models?api_key=...`) — with no timestamp and no status code,
+  so a redirected log could neither be trusted nor tell a 401 from a
+  200. Overriding `log_message` also dropped the control-character
+  scrubbing CPython added to `http.server`'s default logger
+  (gh-100001): a crafted request path could send terminal escape
+  codes to whoever was watching the console, or forge extra lines.
+  This closes the audit's log-rotation item honestly: Switchyard
+  writes no log file, so there is nothing to rotate — the fix is
+  making the stderr lines safe to redirect and keep.
+- Every server log line now goes through one sink: ISO timestamp,
+  credential redaction, control characters escaped as `\xHH`,
+  500-character cap, lock-guarded so handler threads cannot
+  interleave, and a broken or missing stderr (full disk, Windows
+  service) is swallowed instead of breaking the request. Access
+  lines are `METHOD /path STATUS` with the query string and fragment
+  stripped (absolute-form targets too); fallback, error, and
+  connection-closed lines use the same sink. CLI warnings from the
+  Claude Code launcher and browser opener are unchanged. No config
+  changes.
+- 4 new tests (67 total).
+
 ## 2026-12-31 — Setup wizard opens after the server is listening (day 10/30)
 
 - `start.bat` opened the setup URL in the browser before Python had
