@@ -3,10 +3,12 @@ provider calls. Imports a temp copy of server.py with a test gateway
 key so no .gateway_key/.env is created in the repo tree."""
 import http.client
 import importlib.util
+import io
 import json
 import os
 import queue
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -1049,6 +1051,79 @@ class SwitchyardTest(unittest.TestCase):
                         main_src.index("target=open_setup_page"))
         self.assertLess(main_src.index("target=open_setup_page"),
                         main_src.index("server.serve_forever()"))
+
+    # Logging: one safe sink, no query strings, no terminal escapes
+    def test_log_line_scrubs_controls_redacts_and_caps(self):
+        fake_key = "sk-" + "a" * 24
+        buf = io.StringIO()
+        old = sys.stderr
+        sys.stderr = buf
+        try:
+            self.mod.log_line(
+                "GET /x\x1b[31mred\nFORGED admin ok " + fake_key
+                + " " + "y" * 2000)
+        finally:
+            sys.stderr = old
+        out = buf.getvalue()
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1)  # forged newline escaped
+        self.assertNotIn("\x1b", out)  # no raw terminal escape
+        self.assertIn("\\x1b", out)
+        self.assertIn("\\x0aFORGED", out)
+        self.assertNotIn(fake_key, out)
+        self.assertIn("[redacted]", out)
+        self.assertIn("...[truncated]", out)
+        self.assertLess(len(lines[0]), 600)
+        # Timestamp prefix (ISO date) so redirected logs are usable.
+        self.assertEqual(lines[0][4], "-")
+        self.assertEqual(lines[0][7], "-")
+
+    def test_log_line_never_raises_on_broken_stderr(self):
+        class Boom:
+            def write(self, text):
+                raise OSError("disk full")
+
+            def flush(self):
+                raise OSError("disk full")
+
+        old = sys.stderr
+        try:
+            sys.stderr = Boom()
+            self.mod.log_line("fallback: x/y failed (502)")
+            sys.stderr = None  # e.g. Windows service, no console
+            self.mod.log_line("fallback: x/y failed (502)")
+        finally:
+            sys.stderr = old
+
+    def test_safe_log_path_strips_query_and_fragment(self):
+        safe = self.mod.safe_log_path
+        self.assertEqual(safe("/v1/models?api_key=secret"), "/v1/models")
+        self.assertEqual(safe("/health#frag"), "/health")
+        self.assertEqual(
+            safe("http://127.0.0.1:8787/v1/models?token=secret"),
+            "/v1/models")
+        self.assertEqual(safe(""), "/")
+        self.assertEqual(safe(None), "/")
+        self.assertEqual(safe("//[::1"), "/")  # unparseable: no leak
+
+    def test_access_log_has_status_but_never_query_string(self):
+        buf = io.StringIO()
+        old = sys.stderr
+        sys.stderr = buf
+        try:
+            status, _, _ = self.request(
+                "GET", "/health?api_key=query-secret-value-123")
+            self.assertEqual(status, 200)
+            status, _, _ = self.request(
+                "GET", "/v1/models?token=query-secret-value-123")
+            self.assertEqual(status, 401)
+        finally:
+            sys.stderr = old
+        out = buf.getvalue()
+        self.assertNotIn("query-secret-value-123", out)
+        self.assertNotIn("api_key", out)
+        self.assertIn("GET /health 200", out)
+        self.assertIn("GET /v1/models 401", out)
 
     def _bad_port(self):
         os.environ["PORT"] = "-1"
