@@ -207,9 +207,16 @@ providers rather than claiming ones you never set up.
   key is not rendered into the setup page; it is revealed only on an
   explicit click. Do not expose it to a network or the internet — anyone
   who can reach it can spend your keys.
-- **Logging.** Prompts are not logged. Fallback log lines contain only
-  the provider/model and HTTP status; upstream error bodies (which can
-  echo key prefixes) are never forwarded to clients or written to logs.
+- **Logging.** Prompts are not logged, and there is no log file to
+  rotate: log lines go to stderr only, so redirect them yourself if you
+  want them kept. Every line is timestamped and credential-redacted,
+  control characters are escaped (a crafted request path cannot inject
+  terminal escape codes or forge log lines), and lines are
+  length-capped. Access lines are `METHOD /path STATUS` — path only,
+  never the query string, where tokens tend to end up. Fallback lines
+  contain only the provider/model and HTTP status; upstream error
+  bodies (which can echo key prefixes) are never forwarded to clients
+  or written to logs.
 - **Browser clients.** A local web UI (another localhost port) can call
   `/v1/*` and `/health`: CORS preflights are answered for loopback
   origins only (`localhost`, `127.0.0.1`, `[::1]`, any port), echoing
