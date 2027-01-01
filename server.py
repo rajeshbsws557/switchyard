@@ -117,6 +117,51 @@ def redact(text):
     return out
 
 
+# One sink for every server log line. Switchyard writes no log file
+# (stderr only, so there is nothing to rotate), but a user who
+# redirects stderr to a file gets lines that are safe to keep:
+# timestamped, credential-redacted, control characters escaped
+# (a remote client must not be able to send terminal escape codes
+# or forge extra log lines through a crafted request path -- the
+# same scrubbing CPython added to http.server's default log_message
+# in gh-100001, which overriding log_message would otherwise lose),
+# length-capped so one huge request target cannot flood the file,
+# and written under a lock so handler threads cannot interleave.
+# Logging must never break a request: a closed/full stderr (or no
+# stderr at all, as in a Windows service) is swallowed.
+_LOG_LOCK = threading.Lock()
+_LOG_MAX_CHARS = 500
+_CONTROL_CHAR_TABLE = {code: "\\x%02x" % code
+                       for code in list(range(32)) + list(range(127, 160))}
+
+
+def log_line(message):
+    text = redact(message).translate(_CONTROL_CHAR_TABLE)
+    if len(text) > _LOG_MAX_CHARS:
+        text = text[:_LOG_MAX_CHARS] + "...[truncated]"
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(
+        timespec="seconds")
+    try:
+        with _LOG_LOCK:
+            sys.stderr.write(f"{stamp} {text}\n")
+            sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def safe_log_path(path):
+    """Request path for a log line: path only, never the query string.
+
+    Query strings are where tokens end up (?api_key=...), and the
+    fragment has no business in a log either. Absolute-form targets
+    (http://host/path?...) reduce to their path the same way.
+    """
+    try:
+        return urllib.parse.urlparse(path or "").path or "/"
+    except ValueError:
+        return "/"
+
+
 def valid_model_id(model):
     return isinstance(model, str) and bool(_MODEL_ID_RE.match(model))
 
@@ -353,8 +398,8 @@ def load_or_create_gateway_key():
         if len(saved) >= MIN_GATEWAY_KEY_LENGTH:
             return saved, False
         # Empty/truncated key file: never run with a guessable key.
-        sys.stderr.write("warning: .gateway_key was empty or too short; "
-                         "generating a fresh gateway key.\n")
+        log_line("warning: .gateway_key was empty or too short; "
+                 "generating a fresh gateway key.")
     key = "switchyard-" + secrets.token_urlsafe(32)
     _write_key_file(key)
     return key, True
@@ -515,13 +560,12 @@ def call_with_fallback(requested_model, payload, validate_json=False):
             failures.append(exc)
             # Status + provider only: upstream bodies can echo request
             # fragments or key prefixes, so they are never logged.
-            sys.stderr.write(f"fallback: {exc.model_id} failed "
-                             f"({exc.status})\n")
+            log_line(f"fallback: {exc.model_id} failed ({exc.status})")
         except (http.client.HTTPException, ssl.SSLError, OSError,
                 TimeoutError) as exc:
             record_failure(model_id, 502)
             failures.append(UpstreamFailure(model_id, 502, type(exc).__name__))
-            sys.stderr.write(f"fallback: {model_id} failed (502)\n")
+            log_line(f"fallback: {model_id} failed (502)")
     if failures and all(f.status == 400 for f in failures):
         raise UpstreamFailure(failures[-1].model_id, 400,
                               "Unknown provider. Use model=auto or "
@@ -1399,6 +1443,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._head_only = False
         self._response_started = False
+        self._log_status = "-"
 
     def handle(self):
         if not _handler_semaphore.acquire(blocking=False):
@@ -1421,10 +1466,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             _handler_semaphore.release()
 
-    def log_message(self, fmt, *args):  # never log prompts or keys
-        sys.stderr.write("%s %s\n" % (self.command, self.path))
+    def log_message(self, fmt, *args):
+        # Never log prompts, keys, or the query string: method, path
+        # only, and the status send_response recorded. The base
+        # class format/args carry the raw request line, so they are
+        # deliberately ignored.
+        log_line(f"{getattr(self, 'command', None) or '-'} "
+                 f"{safe_log_path(getattr(self, 'path', ''))} "
+                 f"{getattr(self, '_log_status', '-')}")
 
     def send_response(self, code, message=None):
+        # Recorded before super() because send_response -> log_request
+        # -> log_message runs inside it.
+        self._log_status = code
         super().send_response(code, message)
         self._response_started = True
         for name, value in _SECURITY_HEADERS:
@@ -1506,8 +1560,8 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         except Exception as exc:  # always answer with JSON, never hang up
-            sys.stderr.write(f"error: {self.command} {self.path} "
-                             f"{type(exc).__name__}\n")
+            log_line(f"error: {self.command} "
+                     f"{safe_log_path(self.path)} {type(exc).__name__}")
             self.close_connection = True
             if not self._response_started:
                 try:
@@ -2196,7 +2250,7 @@ class GatewayServer(ThreadingHTTPServer):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, BrokenPipeError,
                             TimeoutError, socket.timeout)):
-            sys.stderr.write(f"connection closed: {type(exc).__name__}\n")
+            log_line(f"connection closed: {type(exc).__name__}")
             return
         super().handle_error(request, client_address)
 
