@@ -277,6 +277,52 @@ class SwitchyardTest(unittest.TestCase):
         self.assertIn("default-src 'none'",
                       headers.get("Content-Security-Policy", ""))
 
+    def test_health_unauthenticated_is_status_only(self):
+        # Liveness must not double as reconnaissance: providers,
+        # chain and cooldowns need the gateway key.
+        for headers in (None, {"Authorization": "Bearer wrong-key"}):
+            status, hdrs, body = self.request(
+                "GET", "/health", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"status": "ok"})
+            self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+            self.assertNotIn(b"openrouter", body)
+
+    def test_health_authenticated_detail_and_metrics(self):
+        mod = self.mod
+        saved = mod._PROCESS_STARTED_AT
+        mod._PROCESS_STARTED_AT = time.monotonic() - 65
+        try:
+            status, hdrs, body = self.request(
+                "GET", "/health", headers=self.auth())
+        finally:
+            mod._PROCESS_STARTED_AT = saved
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        detail = json.loads(body)
+        self.assertEqual(detail["status"], "ok")
+        self.assertIn("openrouter", detail["providers"])
+        self.assertEqual(detail["fallback_chain"],
+                         ["openrouter/m-good", "groq/m-good"])
+        self.assertEqual(detail["cooling_down_seconds"], {})
+        self.assertGreaterEqual(detail["uptime_seconds"], 65)
+        # This health request itself is in flight while it answers.
+        self.assertGreaterEqual(detail["in_flight_requests"], 1)
+        self.assertGreaterEqual(detail["requests_total"], 1)
+        self.assertEqual(detail["max_concurrent_handlers"],
+                         mod.MAX_CONCURRENT_HANDLERS)
+        # No key material in the detail view, ever.
+        self.assertNotIn(TEST_KEY.encode(), body)
+
+    def test_health_requests_total_counts_and_in_flight_drains(self):
+        _, _, body = self.request("GET", "/health", headers=self.auth())
+        first = json.loads(body)["requests_total"]
+        _, _, body = self.request("GET", "/health", headers=self.auth())
+        second = json.loads(body)
+        self.assertEqual(second["requests_total"], first + 1)
+        # Sequential requests: only the answering one is in flight.
+        self.assertEqual(second["in_flight_requests"], 1)
+
     def test_setup_html_does_not_render_key(self):
         status, _, body = self.request("GET", "/setup")
         self.assertEqual(status, 200)
