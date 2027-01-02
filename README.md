@@ -71,8 +71,12 @@ flowchart LR
   thinking blocks are sent back upstream as `reasoning_content`, which
   thinking-mode providers with tools require. `redacted_thinking`
   blocks are dropped; they have no upstream equivalent.
-- `GET /health` for status checks (no key needed, localhost Host only);
-  `GET /v1/models` requires the gateway key.
+- `GET /health` for status checks (no key needed, localhost Host only)
+  returns just `{"status": "ok"}`. Send the gateway key
+  (`Authorization: Bearer <key>`) for the detail view: configured
+  providers, fallback chain, cooldowns, uptime, in-flight and total
+  request counts. Operational detail is not handed to unauthenticated
+  callers. `GET /v1/models` requires the gateway key.
 - `POST /v1/messages/count_tokens` returns a local estimate (header
   `X-Switchyard-Estimated: true`), not a provider count: Switchyard has
   no upstream tokenizer, so system/messages/tools are weighted by
