@@ -1420,6 +1420,27 @@ class _KeepaliveReader:
 
 _handler_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLERS)
 
+# Process-local counters for the authenticated /health detail view.
+# Deliberately not persisted and not labelled by provider/model/path:
+# a metrics surface must not become an inventory of the user's setup,
+# and one developer on one machine needs "is it wedged, how long has
+# it been up", not a time-series database.
+_PROCESS_STARTED_AT = time.monotonic()
+_metrics_lock = threading.Lock()
+_in_flight_requests = 0
+_requests_total = 0
+
+
+def _metrics_snapshot():
+    with _metrics_lock:
+        return {
+            "uptime_seconds": max(
+                0, int(time.monotonic() - _PROCESS_STARTED_AT)),
+            "in_flight_requests": _in_flight_requests,
+            "requests_total": _requests_total,
+            "max_concurrent_handlers": MAX_CONCURRENT_HANDLERS,
+        }
+
 _SECURITY_HEADERS = (
     ("Content-Security-Policy",
      "default-src 'none'; script-src 'unsafe-inline'; "
@@ -1540,7 +1561,11 @@ class Handler(BaseHTTPRequestHandler):
         return host in ("127.0.0.1", "localhost")
 
     def _dispatch(self, fn):
+        global _in_flight_requests, _requests_total
         self._response_started = False
+        with _metrics_lock:
+            _in_flight_requests += 1
+            _requests_total += 1
         try:
             if not self._host_ok():
                 # DNS-rebinding defence: a rebound evil.example page is
@@ -1568,6 +1593,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.error_json(500, "Internal gateway error.")
                 except OSError:
                     pass
+        finally:
+            with _metrics_lock:
+                _in_flight_requests -= 1
 
     def do_GET(self):
         self._dispatch(self._do_GET)
@@ -1712,15 +1740,29 @@ class Handler(BaseHTTPRequestHandler):
     def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if path == "/health":
+            # Liveness for anyone (setup wizard, monitors): status
+            # only. The detail view names the configured providers,
+            # the fallback chain and which models are cooling down --
+            # operational reconnaissance that must not be handed to
+            # an unauthenticated caller, especially if HOST is ever
+            # widened beyond loopback (a remote caller can still send
+            # a localhost Host header). Send the gateway key for it.
+            if not self.authorised():
+                return self.send_json(
+                    200, {"status": "ok"},
+                    extra_headers={"Cache-Control": "no-store"})
             now = time.monotonic()
             with _cooldown_lock:
                 _prune_cooldowns(now)
                 cooling = {m: max(0, int(until - now))
                            for m, until in _cooldowns.items() if until > now}
-            self.send_json(200, {"status": "ok",
-                                 "providers": configured_providers(),
-                                 "fallback_chain": FALLBACK_CHAIN,
-                                 "cooling_down_seconds": cooling})
+            detail = {"status": "ok",
+                      "providers": configured_providers(),
+                      "fallback_chain": FALLBACK_CHAIN,
+                      "cooling_down_seconds": cooling}
+            detail.update(_metrics_snapshot())
+            self.send_json(200, detail,
+                           extra_headers={"Cache-Control": "no-store"})
         elif path == "/v1/models":
             if not self.authorised():
                 return self.error_json(401, "Invalid or missing gateway API key.")
