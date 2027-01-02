@@ -1,5 +1,29 @@
 # Changelog
 
+## 2027-01-02 — /health detail requires the gateway key, plus uptime/in-flight (day 12/30)
+
+- `GET /health` answered anyone with the configured providers, the
+  full fallback chain and which models were cooling down. That is
+  operational reconnaissance: harmless while bound to loopback, but
+  if `HOST` is ever widened a remote caller can still send a
+  localhost `Host` header and read the whole setup. Health/metrics
+  guidance is consistent on this split — minimal public liveness,
+  detail behind authentication (dev.to health-check guide;
+  python-observability.com, "Securing the Metrics Endpoint").
+  A Prometheus-style `/metrics` was rejected: for one developer on
+  one machine it is bloat, and unlabelled counters in the detail
+  view answer "is it wedged" without an inventory surface.
+- Unauthenticated (or wrong-key) `/health` now returns only
+  `{"status": "ok"}` with `Cache-Control: no-store` — the setup
+  wizard's restart check is unaffected. With the gateway key it
+  returns the previous detail plus `uptime_seconds`,
+  `in_flight_requests` (including the health request itself),
+  `requests_total` and `max_concurrent_handlers`. Counters are
+  process-local, reset on restart, and carry no provider/model/path
+  labels. Migration: scripts that read providers/chain from
+  `/health` must now send the gateway key.
+- 3 new tests (70 total).
+
 ## 2027-01-01 — Log lines cannot leak query strings or forge entries (day 11/30)
 
 - The access log wrote the raw request target (`self.path`) to stderr,
